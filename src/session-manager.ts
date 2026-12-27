@@ -384,7 +384,10 @@ export class SessionManager {
       headers["X-OpenCode-Agent"] ||
       ""
     ).trim();
-    const targetAcpModelId = this.catalog.resolveAcpModelId(modelId, variant);
+    const targetAcpModelId =
+      requestKind === "title"
+        ? this.catalog.resolveTitleAcpModelId(modelId)
+        : this.catalog.resolveAcpModelId(modelId, variant);
 
     const functionTools: LanguageModelV3FunctionTool[] = isAuxiliary
       ? []

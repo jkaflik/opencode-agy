@@ -105,6 +105,19 @@ describe("model-catalog", () => {
     assert.equal(catalog.resolveAcpModelId("gemini-4-neon", "low"), "gemini-4-neon-low");
     assert.equal(catalog.resolveAcpModelId("gemini-4-neon"), "gemini-4-neon-high");
     assert.equal(catalog.resolveAcpModelId("gemini-4-neon-low"), "gemini-4-neon-low");
+    assert.equal(catalog.resolveTitleAcpModelId("gemini-4-neon"), "gemini-4-neon-low");
+
+    catalog.updateFromSessionNew({
+      sessionId: "s2",
+      models: {
+        availableModels: [
+          { modelId: "gemini-4-neon-high", name: "Gemini Neon (High)" },
+          { modelId: "gemini-helium-low", name: "Gemini Helium (Low)" },
+          { modelId: "gemini-helium-high", name: "Gemini Helium (High)" },
+        ],
+      },
+    });
+    assert.equal(catalog.resolveTitleAcpModelId("gemini-4-neon"), "gemini-helium-low");
   });
 });
 

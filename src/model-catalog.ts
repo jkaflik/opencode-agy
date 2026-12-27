@@ -178,6 +178,18 @@ export class ModelCatalog {
     return modelId;
   }
 
+  /**
+   * Picks the fastest lightweight ACP model available for short auxiliary title requests
+   * (prefers `gemini-helium` at `low` thinking effort, otherwise the requested model at `low`).
+   */
+  resolveTitleAcpModelId(fallbackModelId: string): string {
+    const fast = this.models.find((m) => m.id === "gemini-helium");
+    if (fast) {
+      return fast.variantModelIds["low"] ?? fast.defaultAcpModelId;
+    }
+    return this.resolveAcpModelId(fallbackModelId, "low");
+  }
+
   private saveToDisk(): void {
     try {
       const filePath = this.cachePath;

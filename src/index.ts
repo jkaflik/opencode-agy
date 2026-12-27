@@ -149,21 +149,6 @@ function buildOpenCodeModels(
   return entries;
 }
 
-function deriveTitle(messages: readonly any[]): string | undefined {
-  for (const msg of messages) {
-    if (msg?.role !== "user" || !Array.isArray(msg.content)) continue;
-    const text = msg.content
-      .filter((p: any) => p?.type === "text" && typeof p.text === "string")
-      .map((p: any) => p.text)
-      .join(" ")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (!text) continue;
-    return text.length > 60 ? `${text.slice(0, 57)}...` : text;
-  }
-  return undefined;
-}
-
 /**
  * OpenCode v2 plugin registering the `agy` provider with full OpenCode tool bridge,
  * Code Mode support, and native Nano Banana image model over `agy acp`.
@@ -295,18 +280,6 @@ export default Plugin.define({
             input.headers["x-opencode-request-kind"] = input.kind;
             input.headers["x-opencode-agent"] = input.agent;
             input.headers["x-opencode-variant"] = input.model.variant ?? "";
-          }),
-        { providerID: PROVIDER_ID as any },
-      );
-
-      // Derive titles locally so new chats do not burn an extra ACP turn
-      yield* ctx.session.hook(
-        "title",
-        (input) =>
-          Effect.sync(() => {
-            if (input.result) return;
-            const title = deriveTitle(input.messages as any[]);
-            if (title) input.result = title;
           }),
         { providerID: PROVIDER_ID as any },
       );
