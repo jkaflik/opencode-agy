@@ -1,0 +1,570 @@
+import crypto from "node:crypto";
+import type {
+  LanguageModelV3CallOptions,
+  LanguageModelV3FunctionTool,
+  LanguageModelV3ToolResultPart,
+} from "@ai-sdk/provider";
+import { AcpClient, type AcpSessionUpdate } from "./acp-client.ts";
+import { McpBridgeServer, type IncomingBridgeToolCall } from "./mcp-bridge.ts";
+import { ModelCatalog } from "./model-catalog.ts";
+import {
+  buildHistoryReplayBlocks,
+  buildSystemPromptAppend,
+  convertToolResultOutput,
+  digestMessage,
+  extractSystemAndMessages,
+  hashTools,
+  sha256Short,
+  userMessageToAcpBlocks,
+} from "./prompt-converter.ts";
+import {
+  MCP_SERVER_NAME,
+  type AcpPromptResult,
+  type AcpUsage,
+  type AgyProviderOptions,
+} from "./types.ts";
+
+export interface TurnSink {
+  onThought(delta: string): void;
+  onText(delta: string): void;
+  onUsage(usage: AcpUsage): void;
+  onToolCall(call: IncomingBridgeToolCall): void;
+  onFinish(stopReason: string, usage?: AcpUsage): void;
+  onError(err: Error): void;
+}
+
+type BufferedEvent =
+  | { kind: "thought"; delta: string }
+  | { kind: "text"; delta: string }
+  | { kind: "usage"; usage: AcpUsage }
+  | { kind: "tool_call"; call: IncomingBridgeToolCall }
+  | { kind: "finish"; stopReason: string; usage?: AcpUsage }
+  | { kind: "error"; err: Error };
+
+interface BridgedSession {
+  openCodeSessionId: string;
+  routeKey: string;
+  acpSessionId: string;
+  cwd: string;
+  systemHash: string;
+  toolsHash: string;
+  currentAcpModelId: string;
+  unsubscribeUpdates: () => void;
+  lastActivityAt: number;
+
+  /** Tracks messages already present inside the live ACP session for warm follow-up detection. */
+  pendingNonSystemLen: number;
+  lastSyncedNonSystemLen: number;
+  lastSyncedUserIndex: number;
+  lastSyncedUserDigest: string;
+
+  /** Currently running ACP session/prompt promise (spans across suspended MCP tool turns!). */
+  activePrompt: Promise<void> | null;
+  /** Currently attached OpenCode doStream() consumer (one per OpenCode model step). */
+  activeTurn: TurnSink | null;
+  /** Events emitted between OpenCode doStream() turns, flushed as soon as the next turn attaches. */
+  bufferedEvents: BufferedEvent[];
+}
+
+export class SessionManager {
+  readonly acpClient: AcpClient;
+  readonly mcpBridge: McpBridgeServer;
+  readonly catalog: ModelCatalog;
+
+  private readonly options: Required<
+    Pick<
+      AgyProviderOptions,
+      "sessionIdleTimeoutMs" | "processIdleTimeoutMs" | "maxSessions"
+    >
+  > &
+    AgyProviderOptions;
+  private readonly sessions = new Map<string, BridgedSession>();
+  private readonly onCatalogChanged?: () => void;
+  private cleanupTimer: ReturnType<typeof setInterval> | null = null;
+  private lastProcessActivityAt = Date.now();
+  private disposed = false;
+
+  constructor(
+    options: AgyProviderOptions = {},
+    hooks?: { onCatalogChanged?: () => void },
+  ) {
+    this.options = {
+      ...options,
+      sessionIdleTimeoutMs: options.sessionIdleTimeoutMs ?? 20 * 60 * 1000,
+      processIdleTimeoutMs: options.processIdleTimeoutMs ?? 10 * 60 * 1000,
+      maxSessions: options.maxSessions ?? 12,
+    };
+    this.onCatalogChanged = hooks?.onCatalogChanged;
+    this.acpClient = new AcpClient({
+      agyPath: options.agyPath,
+      agentName: options.agentName,
+      agentsDir: options.agentsDir,
+      processPerSession: options.processPerSession,
+      spawnCwd: options.cwd,
+    });
+    this.mcpBridge = new McpBridgeServer({
+      progressHeartbeatMs: options.progressHeartbeatMs,
+    });
+    this.catalog = new ModelCatalog();
+
+    this.startCleanupLoop();
+  }
+
+  hasSession(openCodeSessionId: string): boolean {
+    return this.sessions.has(openCodeSessionId);
+  }
+
+  private startCleanupLoop(): void {
+    this.cleanupTimer = setInterval(() => {
+      void this.sweepIdle();
+    }, 60_000);
+    this.cleanupTimer.unref();
+  }
+
+  private async sweepIdle(): Promise<void> {
+    if (this.disposed) return;
+    const now = Date.now();
+
+    for (const [key, session] of this.sessions) {
+      if (session.activePrompt || session.activeTurn) continue;
+      if (now - session.lastActivityAt > this.options.sessionIdleTimeoutMs) {
+        await this.closeBridgedSession(key);
+      }
+    }
+
+    if (
+      this.options.processIdleTimeoutMs > 0 &&
+      this.sessions.size === 0 &&
+      this.acpClient.isRunning() &&
+      now - this.lastProcessActivityAt > this.options.processIdleTimeoutMs
+    ) {
+      await this.acpClient.stopProcess();
+    }
+  }
+
+  async refreshModels(): Promise<boolean> {
+    await this.acpClient.ensureStarted();
+    const res = await this.acpClient.newSession({
+      cwd: this.options.cwd || process.cwd(),
+      mcpServers: [],
+    });
+    const changed = this.catalog.updateFromSessionNew(res);
+    await this.acpClient.closeSession(res.sessionId);
+    this.lastProcessActivityAt = Date.now();
+    if (changed) {
+      this.onCatalogChanged?.();
+    }
+    return changed;
+  }
+
+  /**
+   * Executes one OpenCode `LanguageModelV3.doStream()` step, either:
+   *  1. Continuing a suspended MCP tool call inside an active ACP `session/prompt`,
+   *  2. Sending a warm follow-up user turn on an existing ACP session, or
+   *  3. Creating a fresh ACP session (with history replay if mid-conversation).
+   */
+  async executeTurn(
+    modelId: string,
+    callOptions: LanguageModelV3CallOptions,
+    sink: TurnSink,
+  ): Promise<() => void> {
+    const headers = callOptions.headers || {};
+    const openCodeSessionId =
+      headers["x-opencode-session-id"] ||
+      headers["X-OpenCode-Session-Id"] ||
+      `ephemeral-${crypto.randomUUID()}`;
+    const variant = headers["x-opencode-variant"] || headers["X-OpenCode-Variant"] || undefined;
+    const targetAcpModelId = this.catalog.resolveAcpModelId(modelId, variant);
+
+    const functionTools: LanguageModelV3FunctionTool[] = (callOptions.tools || []).filter(
+      (t): t is LanguageModelV3FunctionTool => t.type === "function",
+    );
+    const { systemText, nonSystemMessages } = extractSystemAndMessages(callOptions.prompt);
+    const systemPromptAppend = buildSystemPromptAppend(systemText, functionTools);
+    const systemHash = sha256Short(systemPromptAppend);
+    const toolsHash = hashTools(functionTools);
+    const cwd = this.options.cwd || process.cwd();
+
+    this.lastProcessActivityAt = Date.now();
+
+    const existing = this.sessions.get(openCodeSessionId);
+
+    // ------------------------------------------------------------------
+    // PATH 1: Continue suspended MCP tool call(s) on the live ACP session
+    // ------------------------------------------------------------------
+    if (existing && existing.activePrompt) {
+      const pendingIds = this.mcpBridge.getPendingToolCallIds(existing.routeKey);
+      const matchingResults = this.extractMatchingToolResults(nonSystemMessages, pendingIds);
+
+      if (matchingResults.length > 0) {
+        existing.lastActivityAt = Date.now();
+        existing.pendingNonSystemLen = nonSystemMessages.length;
+        this.attachTurn(existing, sink);
+
+        for (const part of matchingResults) {
+          this.mcpBridge.resolveToolCall(
+            existing.routeKey,
+            part.toolCallId,
+            convertToolResultOutput(part.output),
+          );
+        }
+
+        return this.makeAbortHandler(existing, sink);
+      }
+
+      // If there's an active prompt with no matching tool results, abort/reset it cleanly
+      await this.closeBridgedSession(openCodeSessionId);
+    }
+
+    // ------------------------------------------------------------------
+    // PATH 2: Warm follow-up user message on an existing idle ACP session
+    // ------------------------------------------------------------------
+    const current = this.sessions.get(openCodeSessionId);
+    const canReuseWarm =
+      current !== undefined &&
+      this.acpClient.isRunning() &&
+      current.activePrompt === null &&
+      current.systemHash === systemHash &&
+      current.toolsHash === toolsHash &&
+      nonSystemMessages.length === current.lastSyncedNonSystemLen + 1 &&
+      nonSystemMessages[nonSystemMessages.length - 1]?.role === "user" &&
+      current.lastSyncedUserIndex >= 0 &&
+      current.lastSyncedUserIndex < nonSystemMessages.length &&
+      digestMessage(nonSystemMessages[current.lastSyncedUserIndex]!) ===
+        current.lastSyncedUserDigest;
+
+    if (canReuseWarm && current) {
+      current.lastActivityAt = Date.now();
+      if (current.currentAcpModelId !== targetAcpModelId) {
+        await this.acpClient.setModel(current.acpSessionId, targetAcpModelId);
+        current.currentAcpModelId = targetAcpModelId;
+      }
+
+      const lastMsg = nonSystemMessages[nonSystemMessages.length - 1]!;
+      this.attachTurn(current, sink);
+      this.startAcpPrompt(
+        current,
+        userMessageToAcpBlocks(lastMsg),
+        nonSystemMessages.length,
+        nonSystemMessages.length - 1,
+        digestMessage(lastMsg),
+      );
+      return this.makeAbortHandler(current, sink);
+    }
+
+    // ------------------------------------------------------------------
+    // PATH 3: Fresh ACP session (initial turn, tool/system change, cross-model handoff, or restart recovery)
+    // ------------------------------------------------------------------
+    if (current) {
+      await this.closeBridgedSession(openCodeSessionId);
+    }
+
+    await this.evictIfAtCapacity();
+
+    const session = await this.createBridgedSession({
+      openCodeSessionId,
+      cwd,
+      functionTools,
+      systemPromptAppend,
+      systemHash,
+      toolsHash,
+      targetAcpModelId,
+    });
+
+    const blocks = buildHistoryReplayBlocks(nonSystemMessages);
+    let lastUserIndex = -1;
+    let lastUserDigest = "";
+    for (let i = nonSystemMessages.length - 1; i >= 0; i--) {
+      if (nonSystemMessages[i]!.role === "user") {
+        lastUserIndex = i;
+        lastUserDigest = digestMessage(nonSystemMessages[i]!);
+        break;
+      }
+    }
+
+    this.attachTurn(session, sink);
+    this.startAcpPrompt(
+      session,
+      blocks,
+      nonSystemMessages.length,
+      lastUserIndex,
+      lastUserDigest,
+    );
+    return this.makeAbortHandler(session, sink);
+  }
+
+  private extractMatchingToolResults(
+    messages: readonly LanguageModelV3CallOptions["prompt"][number][],
+    pendingIds: readonly string[],
+  ): LanguageModelV3ToolResultPart[] {
+    if (pendingIds.length === 0) return [];
+    const wanted = new Set(pendingIds);
+    const matched: LanguageModelV3ToolResultPart[] = [];
+
+    // Scan from the tail of the message list so we grab the newest tool results
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i]!;
+      if (msg.role === "tool") {
+        for (const part of msg.content) {
+          if (part.type === "tool-result" && wanted.has(part.toolCallId)) {
+            matched.push(part);
+            wanted.delete(part.toolCallId);
+          }
+        }
+      } else if (matched.length > 0) {
+        break;
+      }
+    }
+    return matched;
+  }
+
+  private async createBridgedSession(params: {
+    openCodeSessionId: string;
+    cwd: string;
+    functionTools: LanguageModelV3FunctionTool[];
+    systemPromptAppend: string;
+    systemHash: string;
+    toolsHash: string;
+    targetAcpModelId: string;
+  }): Promise<BridgedSession> {
+    const routeKey = `${params.openCodeSessionId}-${crypto.randomUUID().slice(0, 8)}`;
+
+    // Placeholder session reference so MCP callback can dispatch immediately
+    let sessionRef: BridgedSession | null = null;
+
+    const mcpUrl = await this.mcpBridge.registerRoute(
+      routeKey,
+      params.functionTools,
+      (call) => {
+        if (!sessionRef) return;
+        this.emitToSession(sessionRef, { kind: "tool_call", call });
+      },
+    );
+
+    let sessionRes;
+    try {
+      sessionRes = await this.acpClient.newSession({
+        cwd: params.cwd,
+        mcpServers:
+          params.functionTools.length > 0
+            ? [
+                {
+                  type: "http",
+                  name: MCP_SERVER_NAME,
+                  url: mcpUrl,
+                  headers: [],
+                },
+              ]
+            : [],
+        systemPromptAppend: params.systemPromptAppend,
+      });
+    } catch (err) {
+      this.mcpBridge.unregisterRoute(routeKey);
+      throw err;
+    }
+
+    const catalogChanged = this.catalog.updateFromSessionNew(sessionRes);
+    if (catalogChanged) {
+      this.onCatalogChanged?.();
+    }
+
+    const currentModelId = sessionRes.models?.currentModelId || "";
+    if (params.targetAcpModelId && params.targetAcpModelId !== currentModelId) {
+      await this.acpClient.setModel(sessionRes.sessionId, params.targetAcpModelId);
+    }
+
+    const session: BridgedSession = {
+      openCodeSessionId: params.openCodeSessionId,
+      routeKey,
+      acpSessionId: sessionRes.sessionId,
+      cwd: params.cwd,
+      systemHash: params.systemHash,
+      toolsHash: params.toolsHash,
+      currentAcpModelId: params.targetAcpModelId || currentModelId,
+      unsubscribeUpdates: () => {},
+      lastActivityAt: Date.now(),
+      pendingNonSystemLen: 0,
+      lastSyncedNonSystemLen: 0,
+      lastSyncedUserIndex: -1,
+      lastSyncedUserDigest: "",
+      activePrompt: null,
+      activeTurn: null,
+      bufferedEvents: [],
+    };
+    sessionRef = session;
+
+    session.unsubscribeUpdates = this.acpClient.onSessionUpdate(
+      session.acpSessionId,
+      (update) => this.handleSessionUpdate(session, update),
+    );
+
+    this.sessions.set(params.openCodeSessionId, session);
+    return session;
+  }
+
+  private handleSessionUpdate(session: BridgedSession, update: AcpSessionUpdate): void {
+    session.lastActivityAt = Date.now();
+    this.lastProcessActivityAt = Date.now();
+
+    if (update.sessionUpdate === "agent_message_chunk") {
+      const content = update.content as { type?: string; text?: string } | undefined;
+      if (content?.type === "text" && typeof content.text === "string" && content.text.length > 0) {
+        this.emitToSession(session, { kind: "text", delta: content.text });
+      }
+      return;
+    }
+
+    if (update.sessionUpdate === "agent_thought_chunk") {
+      const content = update.content as { type?: string; text?: string } | undefined;
+      if (content?.type === "text" && typeof content.text === "string" && content.text.length > 0) {
+        this.emitToSession(session, { kind: "thought", delta: content.text });
+      }
+      return;
+    }
+
+    if (update.sessionUpdate === "usage_update") {
+      const meta = update._meta as { antigravity?: { turnUsage?: AcpUsage } } | undefined;
+      if (meta?.antigravity?.turnUsage) {
+        this.emitToSession(session, { kind: "usage", usage: meta.antigravity.turnUsage });
+      }
+    }
+  }
+
+  private emitToSession(session: BridgedSession, event: BufferedEvent): void {
+    const turn = session.activeTurn;
+    if (!turn) {
+      session.bufferedEvents.push(event);
+      return;
+    }
+
+    switch (event.kind) {
+      case "thought":
+        turn.onThought(event.delta);
+        break;
+      case "text":
+        turn.onText(event.delta);
+        break;
+      case "usage":
+        turn.onUsage(event.usage);
+        break;
+      case "tool_call":
+        // Detach turn BEFORE calling onToolCall so any subsequent events buffer cleanly until OpenCode's next doStream()
+        session.activeTurn = null;
+        turn.onToolCall(event.call);
+        break;
+      case "finish":
+        session.activeTurn = null;
+        turn.onFinish(event.stopReason, event.usage);
+        break;
+      case "error":
+        session.activeTurn = null;
+        turn.onError(event.err);
+        break;
+    }
+  }
+
+  private attachTurn(session: BridgedSession, sink: TurnSink): void {
+    session.activeTurn = sink;
+    while (session.bufferedEvents.length > 0 && session.activeTurn === sink) {
+      const next = session.bufferedEvents.shift()!;
+      this.emitToSession(session, next);
+    }
+  }
+
+  private startAcpPrompt(
+    session: BridgedSession,
+    blocks: ReturnType<typeof buildHistoryReplayBlocks>,
+    nonSystemLenBeforeReply: number,
+    lastUserIndex: number,
+    lastUserDigest: string,
+  ): void {
+    session.pendingNonSystemLen = nonSystemLenBeforeReply;
+    const promptPromise = this.acpClient
+      .prompt(session.acpSessionId, blocks)
+      .then((res: AcpPromptResult) => {
+        session.activePrompt = null;
+        session.lastActivityAt = Date.now();
+        this.lastProcessActivityAt = Date.now();
+        // Account for the assistant message OpenCode will append after finish
+        session.lastSyncedNonSystemLen = session.pendingNonSystemLen + 1;
+        session.lastSyncedUserIndex = lastUserIndex;
+        session.lastSyncedUserDigest = lastUserDigest;
+
+        this.emitToSession(session, {
+          kind: "finish",
+          stopReason: res.stopReason || "end_turn",
+          usage: res.usage,
+        });
+      })
+      .catch((err: unknown) => {
+        session.activePrompt = null;
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.mcpBridge.rejectAllPending(session.routeKey, error);
+        this.emitToSession(session, { kind: "error", err: error });
+      });
+
+    session.activePrompt = promptPromise;
+  }
+
+  private makeAbortHandler(session: BridgedSession, sink: TurnSink): () => void {
+    return () => {
+      if (session.activeTurn === sink) {
+        session.activeTurn = null;
+      }
+      this.acpClient.cancel(session.acpSessionId);
+      this.mcpBridge.rejectAllPending(session.routeKey, new Error("Aborted by OpenCode"));
+    };
+  }
+
+  async interruptSession(openCodeSessionId: string, reason = "Interrupted"): Promise<void> {
+    const session = this.sessions.get(openCodeSessionId);
+    if (!session) return;
+    this.acpClient.cancel(session.acpSessionId);
+    this.mcpBridge.rejectAllPending(session.routeKey, new Error(reason));
+    if (session.activeTurn) {
+      const turn = session.activeTurn;
+      session.activeTurn = null;
+      turn.onError(new Error(reason));
+    }
+  }
+
+  async closeBridgedSession(openCodeSessionId: string): Promise<void> {
+    const session = this.sessions.get(openCodeSessionId);
+    if (!session) return;
+    this.sessions.delete(openCodeSessionId);
+    session.unsubscribeUpdates();
+    session.activeTurn = null;
+    session.bufferedEvents.length = 0;
+    this.mcpBridge.unregisterRoute(session.routeKey);
+    await this.acpClient.closeSession(session.acpSessionId);
+  }
+
+  private async evictIfAtCapacity(): Promise<void> {
+    while (this.sessions.size >= this.options.maxSessions) {
+      let oldestKey: string | null = null;
+      let oldestTs = Infinity;
+      for (const [key, session] of this.sessions) {
+        if (session.activePrompt || session.activeTurn) continue;
+        if (session.lastActivityAt < oldestTs) {
+          oldestTs = session.lastActivityAt;
+          oldestKey = key;
+        }
+      }
+      if (!oldestKey) break;
+      await this.closeBridgedSession(oldestKey);
+    }
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+    for (const key of [...this.sessions.keys()]) {
+      await this.closeBridgedSession(key);
+    }
+    await this.mcpBridge.dispose();
+    await this.acpClient.dispose();
+  }
+}

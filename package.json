@@ -1,0 +1,48 @@
+{
+  "name": "opencode-agy",
+  "version": "0.1.0",
+  "description": "OpenCode v2 provider plugin for Google Antigravity (agy acp) with full OpenCode tool bridge & Code Mode support.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jkaflik/opencode-agy.git"
+  },
+  "homepage": "https://github.com/jkaflik/opencode-agy#readme",
+  "bugs": {
+    "url": "https://github.com/jkaflik/opencode-agy/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "antigravity",
+    "agy",
+    "acp",
+    "mcp",
+    "codemode"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/bridge.test.ts"
+  },
+  "peerDependencies": {
+    "@ai-sdk/provider": "^3.0.0",
+    "@opencode/plugin": "^2.3.2",
+    "effect": "^4.1.0"
+  },
+  "devDependencies": {
+    "@ai-sdk/provider": "^3.0.0",
+    "@opencode/plugin": "^2.3.2",
+    "@types/node": "^22.0.0",
+    "effect": "^4.1.0",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,319 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider";
+import { buildBridgeAgentMarkdown, ensureBridgeAgent } from "../src/agent-setup.ts";
+import { createAgy } from "../src/index.ts";
+import { McpBridgeServer } from "../src/mcp-bridge.ts";
+import { ModelCatalog, parseAcpModelCatalog } from "../src/model-catalog.ts";
+import {
+  buildHistoryReplayBlocks,
+  buildSystemPromptAppend,
+  convertToolResultOutput,
+} from "../src/prompt-converter.ts";
+
+describe("agent-setup", () => {
+  it("creates and idempotently preserves managed bridge agent markdown", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-agy-agent-"));
+    try {
+      const p1 = ensureBridgeAgent({ agentsDir: dir });
+      const content = fs.readFileSync(p1, "utf8");
+      assert.equal(content, buildBridgeAgentMarkdown());
+      assert.match(content, /tools:\s*\[\]/);
+
+      // Idempotent second call
+      const p2 = ensureBridgeAgent({ agentsDir: dir });
+      assert.equal(p2, p1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("model-catalog", () => {
+  it("groups ACP models by base ID and resolves variants", () => {
+    const models = parseAcpModelCatalog({
+      sessionId: "s1",
+      models: {
+        availableModels: [
+          { modelId: "gemini-4-neon-high", name: "Gemini Neon (High)" },
+          { modelId: "gemini-4-neon-low", name: "Gemini Neon (Low)" },
+          { modelId: "gemini-4-neon-xhigh", name: "Gemini Neon (XHigh)" },
+          { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+        ],
+      },
+      configOptions: [
+        {
+          id: "model",
+          name: "Model",
+          type: "select",
+          options: [
+            { value: "gemini-4-neon", name: "Gemini Neon" },
+            { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+          ],
+        },
+      ],
+    });
+
+    const neon = models.find((m) => m.id === "gemini-4-neon");
+    assert.ok(neon);
+    assert.equal(neon.name, "Gemini Neon");
+    assert.deepEqual(
+      neon.variants.map((v) => v.id),
+      ["low", "high", "xhigh"],
+    );
+    assert.equal(neon.defaultAcpModelId, "gemini-4-neon-high");
+
+    const catalog = new ModelCatalog();
+    catalog.updateFromSessionNew({
+      sessionId: "s1",
+      models: {
+        availableModels: [
+          { modelId: "gemini-4-neon-high", name: "Gemini Neon (High)" },
+          { modelId: "gemini-4-neon-low", name: "Gemini Neon (Low)" },
+        ],
+      },
+    });
+    assert.equal(catalog.resolveAcpModelId("gemini-4-neon", "low"), "gemini-4-neon-low");
+    assert.equal(catalog.resolveAcpModelId("gemini-4-neon"), "gemini-4-neon-high");
+    assert.equal(catalog.resolveAcpModelId("gemini-4-neon-low"), "gemini-4-neon-low");
+  });
+});
+
+describe("prompt-converter", () => {
+  it("includes tool name mapping in systemPromptAppend", () => {
+    const tools: LanguageModelV3FunctionTool[] = [
+      {
+        type: "function",
+        name: "execute",
+        description: "Run PsychoScript code",
+        inputSchema: { type: "object", properties: { code: { type: "string" } } },
+      },
+    ];
+    const appended = buildSystemPromptAppend("Follow AGENTS.md", tools);
+    assert.match(appended, /`execute` -> `mcp_opencode_execute`/);
+    assert.match(appended, /Follow AGENTS\.md/);
+  });
+
+  it("converts tool result outputs including denied and errors", () => {
+    assert.deepEqual(convertToolResultOutput({ type: "text", value: "ok" }), {
+      content: [{ type: "text", text: "ok" }],
+    });
+    const denied = convertToolResultOutput({ type: "execution-denied", reason: "nope" });
+    assert.equal(denied.isError, true);
+    assert.match(denied.content[0]!.text!, /nope/);
+  });
+
+  it("builds history replay blocks for multi-turn handoff", () => {
+    const prompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "Hi" }] },
+      { role: "assistant", content: [{ type: "text", text: "Hello!" }] },
+      { role: "user", content: [{ type: "text", text: "Next question" }] },
+    ];
+    const blocks = buildHistoryReplayBlocks(prompt);
+    assert.equal(blocks.length, 2);
+    assert.match(blocks[0]!.text!, /<conversation_history>/);
+    assert.equal(blocks[1]!.text, "Next question");
+  });
+});
+
+describe("mcp-bridge", () => {
+  it("exposes alwaysLoad tools, suspends tools/call, sends SSE progress heartbeats, and resolves cleanly", async () => {
+    const bridge = new McpBridgeServer({ progressHeartbeatMs: 50 });
+    const tools: LanguageModelV3FunctionTool[] = [
+      {
+        type: "function",
+        name: "execute",
+        description: "Run code",
+        inputSchema: {
+          type: "object",
+          properties: { code: { type: "string" } },
+          required: ["code"],
+        },
+      },
+    ];
+
+    let capturedCall: { toolCallId: string; toolName: string; args: Record<string, unknown> } | null = null;
+    const url = await bridge.registerRoute("route-1", tools, (call) => {
+      capturedCall = call;
+      setTimeout(() => {
+        bridge.resolveToolCall("route-1", call.toolCallId, {
+          content: [{ type: "text", text: "RESULT_OK" }],
+        });
+      }, 130);
+    });
+
+    try {
+      // 1. tools/list check
+      const listRes = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+      const listJson = (await listRes.json()) as any;
+      assert.equal(listJson.result.tools.length, 1);
+      assert.equal(listJson.result.tools[0].name, "execute");
+      assert.equal(listJson.result.tools[0]._meta["antigravity/alwaysLoad"], true);
+
+      // 2. tools/call with SSE progressToken
+      const callRes = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "execute",
+            arguments: { code: "return 1 + 1" },
+            _meta: { progressToken: "tok-1" },
+          },
+        }),
+      });
+
+      assert.match(callRes.headers.get("content-type") || "", /text\/event-stream/);
+      const body = await callRes.text();
+      assert.match(body, /notifications\/progress/);
+      assert.match(body, /RESULT_OK/);
+      assert.ok(capturedCall);
+      assert.equal((capturedCall as any).toolName, "execute");
+    } finally {
+      await bridge.dispose();
+    }
+  });
+});
+
+describe("live agy acp tool bridge integration", { skip: process.env.AGY_LIVE_TEST !== "1" }, () => {
+  it("runs a multi-step OpenCode tool call + warm follow-up turn end-to-end", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-agy-e2e-"));
+    const provider = createAgy({ cwd: tmpDir, progressHeartbeatMs: 5_000 });
+    const model = provider("gemini-helium");
+    const sessionId = `e2e-${Date.now()}`;
+
+    const tools: LanguageModelV3FunctionTool[] = [
+      {
+        type: "function",
+        name: "execute",
+        description: "Execute a small Code Mode script and return its output.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            code: { type: "string", description: "Script source to run" },
+          },
+          required: ["code"],
+        },
+      },
+    ];
+
+    try {
+      // Turn 1: Expect model to call our bridged `execute` tool
+      const prompt1: LanguageModelV3Prompt = [
+        {
+          role: "system",
+          content:
+            "You are in OpenCode Code Mode. Always use the `execute` tool when asked to run code.",
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "Call the `execute` tool with code `getSecret()` and tell me the exact secret it returns.",
+            },
+          ],
+        },
+      ];
+
+      const turn1 = await model.doGenerate({
+        prompt: prompt1,
+        tools,
+        headers: {
+          "x-opencode-session-id": sessionId,
+          "x-opencode-variant": "low",
+        },
+      });
+
+      assert.equal(turn1.finishReason.unified, "tool-calls");
+      const toolCall = turn1.content.find((c) => c.type === "tool-call");
+      assert.ok(toolCall && toolCall.type === "tool-call");
+      assert.equal(toolCall.toolName, "execute");
+
+      // Turn 2: Return OpenCode's tool-result and verify the SAME suspended ACP turn finishes
+      const prompt2: LanguageModelV3Prompt = [
+        ...prompt1,
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: toolCall.toolCallId,
+              toolName: toolCall.toolName,
+              input: JSON.parse(toolCall.input),
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: toolCall.toolCallId,
+              toolName: toolCall.toolName,
+              output: { type: "text", value: "SECRET_VALUE_7742" },
+            },
+          ],
+        },
+      ];
+
+      const turn2 = await model.doGenerate({
+        prompt: prompt2,
+        tools,
+        headers: {
+          "x-opencode-session-id": sessionId,
+          "x-opencode-variant": "low",
+        },
+      });
+
+      assert.equal(turn2.finishReason.unified, "stop");
+      const text2 = turn2.content
+        .filter((c) => c.type === "text")
+        .map((c) => c.text)
+        .join("");
+      assert.match(text2, /SECRET_VALUE_7742/);
+
+      // Turn 3: Warm follow-up turn on the SAME ACP session verifying memory retention
+      const prompt3: LanguageModelV3Prompt = [
+        ...prompt2,
+        { role: "assistant", content: [{ type: "text", text: text2 }] },
+        {
+          role: "user",
+          content: [{ type: "text", text: "Repeat ONLY the secret value from earlier." }],
+        },
+      ];
+
+      const turn3 = await model.doGenerate({
+        prompt: prompt3,
+        tools,
+        headers: {
+          "x-opencode-session-id": sessionId,
+          "x-opencode-variant": "low",
+        },
+      });
+
+      assert.equal(turn3.finishReason.unified, "stop");
+      const text3 = turn3.content
+        .filter((c) => c.type === "text")
+        .map((c) => c.text)
+        .join("");
+      assert.match(text3, /SECRET_VALUE_7742/);
+    } finally {
+      await provider.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
