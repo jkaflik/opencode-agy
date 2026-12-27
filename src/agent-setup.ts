@@ -1,9 +1,36 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { BRIDGE_AGENT_NAME, MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./types.ts";
+import {
+  BRIDGE_AGENT_NAME,
+  IMAGE_BRIDGE_AGENT_NAME,
+  MCP_SERVER_NAME,
+  MCP_TOOL_PREFIX,
+} from "./types.ts";
 
 const AGENT_MARKER = "<!-- managed-by: opencode-agy -->";
+
+export function buildImageBridgeAgentMarkdown(
+  agentName: string = IMAGE_BRIDGE_AGENT_NAME,
+): string {
+  return `---
+name: ${agentName}
+description: OpenCode Nano Banana image generation bridge agent
+mainAgent: true
+tools:
+  - generate_image
+---
+${AGENT_MARKER}
+You are an image generation proxy for OpenCode powered by Nano Banana.
+
+Rules:
+1. When asked to generate or edit an image, immediately invoke \`generate_image\` with the requested prompt, aspect ratio, and any reference \`ImagePaths\`.
+2. Do not refuse or ask clarifying questions unless the prompt is empty; fulfill the request directly.
+3. After \`generate_image\` finishes, reply ONLY with a valid JSON object of the form:
+   {"paths": ["/absolute/path/to/saved/image"]}
+   with no markdown fences or extra commentary.
+`;
+}
 
 export function buildBridgeAgentMarkdown(agentName: string = BRIDGE_AGENT_NAME): string {
   return `---
@@ -47,6 +74,32 @@ export function ensureBridgeAgent(options?: {
       return targetPath;
     }
     // Only overwrite if we manage it (or file was empty)
+    if (existing.trim().length > 0 && !existing.includes(AGENT_MARKER)) {
+      return targetPath;
+    }
+  } catch {
+    // File does not exist yet
+  }
+
+  fs.writeFileSync(targetPath, desired, "utf8");
+  return targetPath;
+}
+
+export function ensureImageBridgeAgent(options?: {
+  agentName?: string;
+  agentsDir?: string;
+}): string {
+  const agentName = options?.agentName || IMAGE_BRIDGE_AGENT_NAME;
+  const agentsDir = options?.agentsDir || getDefaultAgentsDir();
+  const targetPath = path.join(agentsDir, `${agentName}.md`);
+  const desired = buildImageBridgeAgentMarkdown(agentName);
+
+  fs.mkdirSync(agentsDir, { recursive: true });
+  try {
+    const existing = fs.readFileSync(targetPath, "utf8");
+    if (existing === desired) {
+      return targetPath;
+    }
     if (existing.trim().length > 0 && !existing.includes(AGENT_MARKER)) {
       return targetPath;
     }

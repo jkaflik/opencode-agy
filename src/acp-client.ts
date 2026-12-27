@@ -1,8 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
-import { ensureBridgeAgent, resolveAgyBinary } from "./agent-setup.ts";
+import { ensureBridgeAgent, ensureImageBridgeAgent, resolveAgyBinary } from "./agent-setup.ts";
 import {
   BRIDGE_AGENT_NAME,
+  IMAGE_BRIDGE_AGENT_NAME,
   MCP_TOOL_PREFIX,
   type AcpPromptResult,
   type AcpSessionNewResult,
@@ -15,6 +16,8 @@ export interface AcpClientOptions {
   processPerSession?: boolean;
   /** Working directory for spawning the `agy acp` process itself (individual sessions pass their own cwd). */
   spawnCwd?: string;
+  /** Optional predicate controlling which ACP tool permission requests are auto-approved (default: only mcp_opencode_*). */
+  allowTool?: (toolName: string) => boolean;
 }
 
 export interface AcpMcpHttpServer {
@@ -97,10 +100,17 @@ export class AcpClient {
 
   private async spawnAndInitialize(): Promise<void> {
     const agentName = this.options.agentName || BRIDGE_AGENT_NAME;
-    ensureBridgeAgent({
-      agentName,
-      agentsDir: this.options.agentsDir,
-    });
+    if (agentName === IMAGE_BRIDGE_AGENT_NAME) {
+      ensureImageBridgeAgent({
+        agentName,
+        agentsDir: this.options.agentsDir,
+      });
+    } else {
+      ensureBridgeAgent({
+        agentName,
+        agentsDir: this.options.agentsDir,
+      });
+    }
 
     const agyBin = resolveAgyBinary(this.options.agyPath);
     const args = [
@@ -251,8 +261,10 @@ export class AcpClient {
       const options = (params?.options as Array<{ optionId: string; kind?: string }>) || [];
       const toolName = String(toolCall?.name || "");
 
-      // Fail-closed guard: ONLY approve tools belonging to our OpenCode MCP bridge.
-      const isOpenCodeBridgeTool = toolName.startsWith(MCP_TOOL_PREFIX);
+      // Fail-closed guard: ONLY approve explicitly permitted tools (default: OpenCode MCP bridge tools).
+      const isAllowed = this.options.allowTool
+        ? this.options.allowTool(toolName)
+        : toolName.startsWith(MCP_TOOL_PREFIX);
       const allowOpt = options.find(
         (o) => o.kind === "allow_once" || o.kind === "allow_always" || o.optionId === "allow",
       );
@@ -260,7 +272,7 @@ export class AcpClient {
         (o) => o.kind === "reject_once" || o.kind === "reject_always" || o.optionId === "deny",
       );
 
-      const selected = isOpenCodeBridgeTool ? allowOpt ?? options[0] : rejectOpt ?? options[0];
+      const selected = isAllowed ? allowOpt ?? options[0] : rejectOpt ?? options[0];
       this.sendRaw({
         jsonrpc: "2.0",
         id,

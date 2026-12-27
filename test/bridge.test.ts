@@ -4,7 +4,17 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider";
-import { buildBridgeAgentMarkdown, ensureBridgeAgent } from "../src/agent-setup.ts";
+import {
+  buildBridgeAgentMarkdown,
+  buildImageBridgeAgentMarkdown,
+  ensureBridgeAgent,
+  ensureImageBridgeAgent,
+} from "../src/agent-setup.ts";
+import {
+  detectImageMeta,
+  inferAspectRatio,
+  pickNonOverwritePath,
+} from "../src/image-model.ts";
 import { createAgy } from "../src/index.ts";
 import { McpBridgeServer } from "../src/mcp-bridge.ts";
 import { ModelCatalog, parseAcpModelCatalog } from "../src/model-catalog.ts";
@@ -27,6 +37,11 @@ describe("agent-setup", () => {
       // Idempotent second call
       const p2 = ensureBridgeAgent({ agentsDir: dir });
       assert.equal(p2, p1);
+
+      const imgPath = ensureImageBridgeAgent({ agentsDir: dir });
+      const imgContent = fs.readFileSync(imgPath, "utf8");
+      assert.equal(imgContent, buildImageBridgeAgentMarkdown());
+      assert.match(imgContent, /generate_image/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -190,6 +205,41 @@ describe("prompt-converter", () => {
       thoughtTokens: 124,
     });
     assert.equal(dup.delta, undefined);
+  });
+});
+
+describe("image-model helpers", () => {
+  it("infers aspect ratios from explicit values or WxH sizes", () => {
+    assert.equal(inferAspectRatio("16:9", "1024x1024"), "16:9");
+    assert.equal(inferAspectRatio(undefined, "1024x1024"), "1:1");
+    assert.equal(inferAspectRatio(undefined, "1672x941"), "16:9");
+    assert.equal(inferAspectRatio(undefined, "941x1672"), "9:16");
+    assert.equal(inferAspectRatio(undefined, "1536x1024"), "3:2");
+  });
+
+  it("detects PNG and JPEG dimensions and avoids overwriting existing files", async () => {
+    // Minimal 24-byte PNG header with 320x240 IHDR
+    const png = new Uint8Array(24);
+    png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const view = new DataView(png.buffer);
+    view.setUint32(16, 320, false);
+    view.setUint32(20, 240, false);
+    assert.deepEqual(detectImageMeta(png), {
+      mimeType: "image/png",
+      extension: ".png",
+      width: 320,
+      height: 240,
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-agy-img-path-"));
+    try {
+      const target = path.join(tmpDir, "hero.jpg");
+      assert.equal(await pickNonOverwritePath(target), target);
+      fs.writeFileSync(target, "existing");
+      assert.equal(await pickNonOverwritePath(target), path.join(tmpDir, "hero-v2.jpg"));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -385,6 +435,34 @@ describe("live agy acp tool bridge integration", { skip: process.env.AGY_LIVE_TE
         .map((c) => c.text)
         .join("");
       assert.match(text3, /SECRET_VALUE_7742/);
+    } finally {
+      await provider.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("generates an image via Nano Banana (ImageModelV3)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-agy-nb-e2e-"));
+    const provider = createAgy({ cwd: tmpDir });
+    const imgModel = provider.imageModel("nano-banana");
+
+    try {
+      const result = await imgModel.doGenerate({
+        prompt: "Minimal flat yellow star icon on a dark navy background, centered, no text",
+        n: 1,
+        aspectRatio: "1:1",
+        size: undefined,
+        seed: undefined,
+        files: undefined,
+        mask: undefined,
+        providerOptions: {},
+      });
+
+      assert.equal(result.images.length, 1);
+      assert.ok(result.images[0] instanceof Uint8Array);
+      assert.ok(result.images[0].length > 1_000, "Expected non-empty image bytes");
+      const meta = detectImageMeta(result.images[0]);
+      assert.match(meta.mimeType, /^image\/(jpeg|png|webp)$/);
     } finally {
       await provider.dispose();
       fs.rmSync(tmpDir, { recursive: true, force: true });

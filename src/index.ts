@@ -1,16 +1,39 @@
-import type { LanguageModelV3 } from "@ai-sdk/provider";
+import type { ImageModelV3, LanguageModelV3 } from "@ai-sdk/provider";
 import { Plugin } from "@opencode/plugin/effect";
 import { Effect, Stream } from "effect";
+import {
+  AgyImageModel,
+  ImageBridgeServer,
+  NanoBananaGenerator,
+} from "./image-model.ts";
 import { AgyLanguageModel } from "./language-model.ts";
 import { SessionManager } from "./session-manager.ts";
 import {
+  IMAGE_MODEL_ID,
   PROVIDER_ID,
   type AgyModelSpec,
   type AgyProviderOptions,
 } from "./types.ts";
 
 export { AcpClient } from "./acp-client.ts";
-export { ensureBridgeAgent, resolveAgyBinary } from "./agent-setup.ts";
+export {
+  buildBridgeAgentMarkdown,
+  buildImageBridgeAgentMarkdown,
+  ensureBridgeAgent,
+  ensureImageBridgeAgent,
+  resolveAgyBinary,
+} from "./agent-setup.ts";
+export {
+  AgyImageModel,
+  ImageBridgeServer,
+  NanoBananaGenerator,
+  SUPPORTED_ASPECT_RATIOS,
+  detectImageMeta,
+  inferAspectRatio,
+  pickNonOverwritePath,
+  saveImageArtifactToPath,
+} from "./image-model.ts";
+export { model as createAgyImageProviderModel } from "./image-provider.ts";
 export { AgyLanguageModel } from "./language-model.ts";
 export { McpBridgeServer } from "./mcp-bridge.ts";
 export { ModelCatalog, parseAcpModelCatalog } from "./model-catalog.ts";
@@ -20,34 +43,50 @@ export * from "./types.ts";
 export interface AgyProvider {
   (modelId: string): LanguageModelV3;
   languageModel(modelId: string): LanguageModelV3;
+  imageModel(modelId?: string): ImageModelV3;
   readonly manager: SessionManager;
+  readonly imageGenerator: NanoBananaGenerator;
   dispose(): Promise<void>;
 }
 
 /**
- * Standalone Vercel AI SDK (LanguageModelV3) factory for Google Antigravity (`agy acp`).
+ * Standalone Vercel AI SDK (LanguageModelV3 + ImageModelV3) factory for Google Antigravity (`agy acp`).
  * Useful for tests, scripts, or direct AI SDK usage outside OpenCode plugins.
  */
 export function createAgy(options: AgyProviderOptions = {}): AgyProvider {
   const manager = new SessionManager(options);
   manager.catalog.loadFromDisk();
+  const imageGenerator = new NanoBananaGenerator(options);
 
   const createModel = (modelId: string): LanguageModelV3 =>
     new AgyLanguageModel(modelId, manager);
+  const createImageModel = (modelId: string = IMAGE_MODEL_ID): ImageModelV3 =>
+    new AgyImageModel(modelId, imageGenerator);
 
   const provider = ((modelId: string) => createModel(modelId)) as AgyProvider;
   provider.languageModel = createModel;
+  provider.imageModel = createImageModel;
   Object.defineProperty(provider, "manager", {
     value: manager,
     enumerable: true,
   });
-  provider.dispose = () => manager.dispose();
+  Object.defineProperty(provider, "imageGenerator", {
+    value: imageGenerator,
+    enumerable: true,
+  });
+  provider.dispose = async () => {
+    await Promise.all([manager.dispose(), imageGenerator.dispose()]);
+  };
 
   return provider;
 }
 
-function buildOpenCodeModels(models: readonly AgyModelSpec[], generation: string): any[] {
-  return models.map((m) => ({
+function buildOpenCodeModels(
+  models: readonly AgyModelSpec[],
+  generation: string,
+  imageBridge: { baseUrl: string; token: string } | null,
+): any[] {
+  const entries: any[] = models.map((m) => ({
     id: m.id,
     modelID: m.id,
     providerID: PROVIDER_ID,
@@ -72,6 +111,41 @@ function buildOpenCodeModels(models: readonly AgyModelSpec[], generation: string
       output: m.maxOutput,
     },
   }));
+
+  if (imageBridge) {
+    entries.push({
+      id: IMAGE_MODEL_ID,
+      modelID: IMAGE_MODEL_ID,
+      providerID: PROVIDER_ID,
+      type: "image",
+      family: "nano-banana",
+      name: "Nano Banana",
+      package: new URL("./image-provider.ts", import.meta.url).href,
+      settings: {
+        baseURL: imageBridge.baseUrl,
+        agyBridgeGeneration: generation,
+      },
+      headers: {
+        "x-agy-image-token": imageBridge.token,
+      },
+      capabilities: {
+        tools: false,
+        input: ["text", "image/png", "image/jpeg", "image/webp"],
+        output: ["image/jpeg", "image/png"],
+      },
+      variants: [],
+      time: { released: 0 },
+      cost: [],
+      status: "active",
+      enabled: true,
+      limit: {
+        context: 0,
+        output: 0,
+      },
+    });
+  }
+
+  return entries;
 }
 
 function deriveTitle(messages: readonly any[]): string | undefined {
@@ -90,8 +164,8 @@ function deriveTitle(messages: readonly any[]): string | undefined {
 }
 
 /**
- * OpenCode v2 plugin registering the `agy` provider with full OpenCode tool bridge
- * and Code Mode support over `agy acp`.
+ * OpenCode v2 plugin registering the `agy` provider with full OpenCode tool bridge,
+ * Code Mode support, and native Nano Banana image model over `agy acp`.
  */
 export default Plugin.define({
   id: "opencode-agy",
@@ -99,6 +173,7 @@ export default Plugin.define({
     Effect.gen(function* () {
       const generation = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const opts = ((ctx as any).options ?? {}) as AgyProviderOptions;
+      const enableImageGeneration = opts.enableImageGeneration !== false;
 
       const manager = new SessionManager(
         {
@@ -112,8 +187,30 @@ export default Plugin.define({
         },
       );
 
-      // Ensure `agy acp` and local MCP HTTP bridge shut down cleanly on plugin reload / exit
-      yield* Effect.addFinalizer(() => Effect.promise(() => manager.dispose()));
+      const imageGenerator = enableImageGeneration
+        ? new NanoBananaGenerator({
+            ...opts,
+            cwd: opts.cwd || ctx.location.directory,
+          })
+        : null;
+      const imageBridgeServer = imageGenerator
+        ? new ImageBridgeServer(imageGenerator)
+        : null;
+
+      // Ensure `agy acp` processes and local HTTP bridges shut down cleanly on plugin reload / exit
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(async () => {
+          await Promise.all([
+            manager.dispose(),
+            imageBridgeServer ? imageBridgeServer.close() : Promise.resolve(),
+            imageGenerator ? imageGenerator.dispose() : Promise.resolve(),
+          ]);
+        }),
+      );
+
+      const imageBridgeEndpoint = imageBridgeServer
+        ? yield* Effect.promise(() => imageBridgeServer.start())
+        : null;
 
       const cacheStatus = manager.catalog.loadFromDisk();
 
@@ -129,7 +226,11 @@ export default Plugin.define({
             activation: "auto",
             package: `aisdk:${PROVIDER_ID}`,
           } as any,
-          models: buildOpenCodeModels(manager.catalog.getModels(), generation) as any,
+          models: buildOpenCodeModels(
+            manager.catalog.getModels(),
+            generation,
+            imageBridgeEndpoint,
+          ) as any,
         });
       });
 
@@ -155,6 +256,9 @@ export default Plugin.define({
           Effect.sync(() => {
             input.sdk = {
               languageModel: (id: string) => new AgyLanguageModel(id, manager),
+              ...(imageGenerator
+                ? { imageModel: (id: string) => new AgyImageModel(id, imageGenerator) }
+                : {}),
             };
           }),
         { providerID: PROVIDER_ID as any },

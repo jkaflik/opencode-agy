@@ -9,6 +9,7 @@ Uses your existing local `agy login` session while keeping OpenCode in control o
 - **No built-in `agy` workspace tools:** Runs `agy acp` with a managed global agent (`~/.gemini/config/agents/opencode-bridge.md`, `tools: []`), `--include-default-customizations=false`, and a fail-closed ACP permission guard that only approves `mcp_opencode_*` calls.
 - **Suspended MCP Tool Bridge:** Exposes OpenCode's live `options.tools` (including Code Mode `execute` and your MCP servers) over a local per-session Streamable HTTP MCP endpoint with `_meta["antigravity/alwaysLoad"] = true`. When the model calls a tool, the MCP request suspends on a deferred promise while OpenCode executes the tool natively, then resumes the same ACP turn with prompt cache intact.
 - **Long-running tool heartbeats:** Automatically streams MCP `notifications/progress` over SSE while waiting on OpenCode tool execution or user approval.
+- **Nano Banana image generation:** Exposes `agy/nano-banana` as a native OpenCode `type: "image"` model (supporting both generation and reference-based editing) through a dedicated, lazy-spawned `opencode-image-bridge` agent (`tools: [generate_image]`). OpenCode's built-in `generate_image` tool automatically selects `agy/nano-banana` in `agy/*` sessions, and any other model can select it via `models` or `experimental.image_generate.model`.
 - **Process lifecycle:** Spawns a single shared `agy acp` process lazily on first use, reuses warm sessions across turns, cleans up idle sessions/processes automatically, and shuts down cleanly with OpenCode.
 
 ## Prerequisites
@@ -81,6 +82,8 @@ Reload OpenCode (`opencode reload`), connect **Antigravity Agent** via `/connect
 | `processIdleTimeoutMs` | `600000` (10m) | Stop idle `agy acp` when 0 sessions remain (`0` disables) |
 | `maxSessions` | `12` | Max concurrent live ACP sessions |
 | `progressHeartbeatMs` | `15000` (15s) | SSE progress heartbeat interval for suspended MCP tool calls |
+| `enableImageGeneration` | `true` | Register `agy/nano-banana` as a native OpenCode image model (used automatically by OpenCode's built-in `generate_image` tool) |
+| `imageOrchestratorModel` | `gemini-helium-low` | ACP model used to invoke `generate_image` for Nano Banana |
 
 ## Development
 

@@ -2,6 +2,8 @@ export const PROVIDER_ID = "agy" as const;
 export const MCP_SERVER_NAME = "opencode" as const;
 export const MCP_TOOL_PREFIX = `mcp_${MCP_SERVER_NAME}_` as const;
 export const BRIDGE_AGENT_NAME = "opencode-bridge" as const;
+export const IMAGE_BRIDGE_AGENT_NAME = "opencode-image-bridge" as const;
+export const IMAGE_MODEL_ID = "nano-banana" as const;
 
 export interface AgyVariantSpec {
   id: string;
@@ -39,6 +41,10 @@ export interface AgyProviderOptions {
   agentName?: string;
   /** Optional custom directory where the bridge agent markdown file is stored (default: ~/.gemini/config/agents). */
   agentsDir?: string;
+  /** Enable Nano Banana image generation model (`agy/nano-banana`) and `agy_generate_image` tool (default: true). */
+  enableImageGeneration?: boolean;
+  /** ACP model used to drive `generate_image` calls for Nano Banana (default: "gemini-helium-low"). */
+  imageOrchestratorModel?: string;
 }
 
 export interface AcpUsage {
