@@ -16,8 +16,8 @@ ${AGENT_MARKER}
 You are running as a bridged model backend inside OpenCode.
 
 Rules for tool usage:
-1. Use ONLY the tools provided by the "${MCP_SERVER_NAME}" MCP server (exposed to you with the \`${MCP_TOOL_PREFIX}\` prefix).
-2. Whenever OpenCode instructions refer to a tool by its bare name \`<tool>\` (for example \`execute\`, \`read\`, \`edit\`, \`bash\`, \`grep\`, \`glob\`), invoke \`${MCP_TOOL_PREFIX}<tool>\`.
+1. Use ONLY the tools provided by the "${MCP_SERVER_NAME}" MCP server (exposed to you with a \`${MCP_TOOL_PREFIX}\` prefix, which may include a per-session suffix such as \`${MCP_TOOL_PREFIX}<id>_<tool>\`).
+2. Whenever OpenCode instructions refer to a tool by its bare name \`<tool>\` (for example \`execute\`, \`read\`, \`edit\`, \`bash\`, \`grep\`, \`glob\`), invoke the exact matching tool name from your declared tool list.
 3. Never call Antigravity built-in helper tools such as \`list_resources\`, \`read_resource\`, or \`manage_task\`.
 4. Follow all system instructions, workspace rules, and Code Mode instructions supplied by OpenCode.
 `;

@@ -43,6 +43,7 @@ type BufferedEvent =
 
 interface BridgedSession {
   openCodeSessionId: string;
+  ephemeral: boolean;
   routeKey: string;
   acpSessionId: string;
   cwd: string;
@@ -169,16 +170,29 @@ export class SessionManager {
     sink: TurnSink,
   ): Promise<() => void> {
     const headers = callOptions.headers || {};
-    const openCodeSessionId =
+    const rawSessionId =
       headers["x-opencode-session-id"] ||
       headers["X-OpenCode-Session-Id"] ||
       `ephemeral-${crypto.randomUUID()}`;
+    const requestKind = (
+      headers["x-opencode-request-kind"] ||
+      headers["X-OpenCode-Request-Kind"] ||
+      "primary"
+    ).toLowerCase();
+    const isAuxiliary = requestKind !== "primary";
+    // Auxiliary requests (compaction, title, generate) share x-opencode-session-id with the
+    // primary agent loop, so they MUST run in isolated ephemeral ACP sessions with no tools.
+    const openCodeSessionId = isAuxiliary
+      ? `aux:${requestKind}:${rawSessionId}:${crypto.randomUUID().slice(0, 8)}`
+      : rawSessionId;
     const variant = headers["x-opencode-variant"] || headers["X-OpenCode-Variant"] || undefined;
     const targetAcpModelId = this.catalog.resolveAcpModelId(modelId, variant);
 
-    const functionTools: LanguageModelV3FunctionTool[] = (callOptions.tools || []).filter(
-      (t): t is LanguageModelV3FunctionTool => t.type === "function",
-    );
+    const functionTools: LanguageModelV3FunctionTool[] = isAuxiliary
+      ? []
+      : (callOptions.tools || []).filter(
+          (t): t is LanguageModelV3FunctionTool => t.type === "function",
+        );
     const { systemText, nonSystemMessages } = extractSystemAndMessages(callOptions.prompt);
     const systemPromptAppend = buildSystemPromptAppend(systemText, functionTools);
     const systemHash = sha256Short(systemPromptAppend);
@@ -263,6 +277,7 @@ export class SessionManager {
 
     const session = await this.createBridgedSession({
       openCodeSessionId,
+      ephemeral: isAuxiliary,
       cwd,
       functionTools,
       systemPromptAppend,
@@ -320,6 +335,7 @@ export class SessionManager {
 
   private async createBridgedSession(params: {
     openCodeSessionId: string;
+    ephemeral: boolean;
     cwd: string;
     functionTools: LanguageModelV3FunctionTool[];
     systemPromptAppend: string;
@@ -375,6 +391,7 @@ export class SessionManager {
 
     const session: BridgedSession = {
       openCodeSessionId: params.openCodeSessionId,
+      ephemeral: params.ephemeral,
       routeKey,
       acpSessionId: sessionRes.sessionId,
       cwd: params.cwd,
@@ -495,12 +512,18 @@ export class SessionManager {
           stopReason: res.stopReason || "end_turn",
           usage: res.usage,
         });
+        if (session.ephemeral) {
+          void this.closeBridgedSession(session.openCodeSessionId);
+        }
       })
       .catch((err: unknown) => {
         session.activePrompt = null;
         const error = err instanceof Error ? err : new Error(String(err));
         this.mcpBridge.rejectAllPending(session.routeKey, error);
         this.emitToSession(session, { kind: "error", err: error });
+        if (session.ephemeral) {
+          void this.closeBridgedSession(session.openCodeSessionId);
+        }
       });
 
     session.activePrompt = promptPromise;
@@ -513,6 +536,9 @@ export class SessionManager {
       }
       this.acpClient.cancel(session.acpSessionId);
       this.mcpBridge.rejectAllPending(session.routeKey, new Error("Aborted by OpenCode"));
+      if (session.ephemeral) {
+        void this.closeBridgedSession(session.openCodeSessionId);
+      }
     };
   }
 

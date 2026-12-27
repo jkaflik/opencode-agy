@@ -44,15 +44,13 @@ export function buildSystemPromptAppend(
   const sections: string[] = [];
 
   if (tools.length > 0) {
-    const mappingList = tools
-      .map((t) => `\`${t.name}\` -> \`${MCP_TOOL_PREFIX}${t.name}\``)
-      .join(", ");
+    const bareNames = tools.map((t) => `\`${t.name}\``).join(", ");
     sections.push(
       [
         "[OpenCode Tool Bridge]",
-        `All OpenCode tools are exposed via the "opencode" MCP server with the \`${MCP_TOOL_PREFIX}\` prefix.`,
-        `Tool name mapping: ${mappingList}.`,
-        "When instructions below refer to a tool by its bare name, always invoke the corresponding prefixed MCP tool.",
+        `All OpenCode tools are exposed via the "opencode" MCP server with a \`${MCP_TOOL_PREFIX}\` prefix (which may include a per-session suffix such as \`${MCP_TOOL_PREFIX}<id>_<tool>\`).`,
+        `Bridged OpenCode tools: ${bareNames}.`,
+        "When instructions below refer to a tool by its bare name, always invoke the exact matching tool name from your declared tool list (do not guess un-suffixed names).",
       ].join("\n"),
     );
   }

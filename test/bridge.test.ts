@@ -93,7 +93,8 @@ describe("prompt-converter", () => {
       },
     ];
     const appended = buildSystemPromptAppend("Follow AGENTS.md", tools);
-    assert.match(appended, /`execute` -> `mcp_opencode_execute`/);
+    assert.match(appended, /Bridged OpenCode tools: `execute`/);
+    assert.match(appended, /mcp_opencode_/);
     assert.match(appended, /Follow AGENTS\.md/);
   });
 
