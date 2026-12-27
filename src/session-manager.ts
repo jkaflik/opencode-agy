@@ -194,7 +194,9 @@ export class SessionManager {
           (t): t is LanguageModelV3FunctionTool => t.type === "function",
         );
     const { systemText, nonSystemMessages } = extractSystemAndMessages(callOptions.prompt);
-    const systemPromptAppend = buildSystemPromptAppend(systemText, functionTools);
+    const systemPromptAppend = buildSystemPromptAppend(systemText, functionTools, {
+      isAuxiliary,
+    });
     const systemHash = sha256Short(systemPromptAppend);
     const toolsHash = hashTools(functionTools);
     const cwd = this.options.cwd || process.cwd();
@@ -286,7 +288,7 @@ export class SessionManager {
       targetAcpModelId,
     });
 
-    const blocks = buildHistoryReplayBlocks(nonSystemMessages);
+    const blocks = buildHistoryReplayBlocks(nonSystemMessages, { isAuxiliary });
     let lastUserIndex = -1;
     let lastUserDigest = "";
     for (let i = nonSystemMessages.length - 1; i >= 0; i--) {

@@ -118,6 +118,37 @@ describe("prompt-converter", () => {
     assert.match(blocks[0]!.text!, /<conversation_history>/);
     assert.equal(blocks[1]!.text, "Next question");
   });
+
+  it("caps massive history replay below Antigravity input truncation limit while preserving final compaction prompt", () => {
+    const hugeBlob = "x".repeat(50_000);
+    const prompt: LanguageModelV3Prompt = [
+      {
+        role: "user",
+        content: [{ type: "text", text: "<conversation-checkpoint>\nKeep this summary.\n</conversation-checkpoint>" }],
+      },
+      ...Array.from({ length: 12 }, (_, i) => ({
+        role: "tool" as const,
+        content: [
+          {
+            type: "tool-result" as const,
+            toolCallId: `c_${i}`,
+            toolName: "read",
+            output: { type: "text" as const, value: `FILE_${i}_${hugeBlob}` },
+          },
+        ],
+      })),
+      {
+        role: "user",
+        content: [{ type: "text", text: "REQUIRED_COMPACTION_TEMPLATE_MARKER" }],
+      },
+    ];
+
+    const blocks = buildHistoryReplayBlocks(prompt, { isAuxiliary: true });
+    const totalLen = blocks.reduce((sum, b) => sum + (b.text?.length ?? 0), 0);
+    assert.ok(totalLen < 145_000, `Expected totalLen < 145000, got ${totalLen}`);
+    assert.match(blocks[0]!.text!, /Keep this summary/);
+    assert.equal(blocks[blocks.length - 1]!.text, "REQUIRED_COMPACTION_TEMPLATE_MARKER");
+  });
 });
 
 describe("mcp-bridge", () => {

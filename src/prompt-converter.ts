@@ -40,10 +40,19 @@ export function extractSystemAndMessages(prompt: LanguageModelV3Prompt): {
 export function buildSystemPromptAppend(
   openCodeSystemText: string,
   tools: readonly LanguageModelV3FunctionTool[],
+  options?: { isAuxiliary?: boolean },
 ): string {
   const sections: string[] = [];
 
-  if (tools.length > 0) {
+  if (options?.isAuxiliary) {
+    sections.push(
+      [
+        "[OpenCode Auxiliary Request]",
+        "This is a text-only request (for example compaction, summarization, or title generation). No tools are provided or needed.",
+        "Do NOT complain about missing tools; follow the instructions and exact output format/template requested below.",
+      ].join("\n"),
+    );
+  } else if (tools.length > 0) {
     const bareNames = tools.map((t) => `\`${t.name}\``).join(", ");
     sections.push(
       [
@@ -197,54 +206,87 @@ export function convertToolResultOutput(output: LanguageModelV3ToolResultOutput)
   }
 }
 
-function summarizeToolResultOutput(output: LanguageModelV3ToolResultOutput): string {
+const MAX_REPLAY_TOTAL_CHARS = 140_000;
+const MAX_CHECKPOINT_CHARS = 24_000;
+const MAX_HISTORICAL_TOOL_RESULT_CHARS = 2_000;
+const MAX_HISTORICAL_MESSAGE_CHARS = 8_000;
+
+function truncateMiddle(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const omitted = text.length - maxChars;
+  const headLen = Math.floor(maxChars * 0.65);
+  const tailLen = Math.max(0, maxChars - headLen - 48);
+  return `${text.slice(0, headLen)}\n[... ${omitted} chars truncated ...]\n${text.slice(text.length - tailLen)}`;
+}
+
+function summarizeToolResultOutput(
+  output: LanguageModelV3ToolResultOutput,
+  maxChars?: number,
+): string {
   const mcp = convertToolResultOutput(output);
-  const text = mcp.content
+  const raw = mcp.content
     .map((c) => (c.type === "text" ? c.text || "" : `[image: ${c.mimeType || "image"}]`))
     .join("\n");
+  const text = maxChars ? truncateMiddle(raw, maxChars) : raw;
   return mcp.isError ? `[ERROR] ${text}` : text;
 }
 
-export function formatMessageAsTranscript(msg: LanguageModelV3Message): string {
+export function formatMessageAsTranscript(
+  msg: LanguageModelV3Message,
+  options?: { maxToolResultChars?: number; maxMessageChars?: number },
+): string {
+  const maxTool = options?.maxToolResultChars;
+  let formatted = "";
+
   if (msg.role === "system") {
-    return `[System]\n${msg.content}`;
-  }
-  if (msg.role === "user") {
+    formatted = `[System]\n${msg.content}`;
+  } else if (msg.role === "user") {
     const parts = msg.content.map((p) =>
       p.type === "text" ? p.text : `[Attached ${p.mediaType}: ${p.filename || "file"}]`,
     );
-    return `[User]\n${parts.join("\n")}`;
-  }
-  if (msg.role === "assistant") {
+    formatted = `[User]\n${parts.join("\n")}`;
+  } else if (msg.role === "assistant") {
     const parts: string[] = [];
     for (const p of msg.content) {
       if (p.type === "text" && p.text) {
         parts.push(p.text);
       } else if (p.type === "tool-call") {
-        const inputStr = typeof p.input === "string" ? p.input : JSON.stringify(p.input);
+        const rawInput = typeof p.input === "string" ? p.input : JSON.stringify(p.input);
+        const inputStr = maxTool ? truncateMiddle(rawInput, maxTool) : rawInput;
         parts.push(`[Tool Call: ${p.toolName}(${inputStr})]`);
       } else if (p.type === "tool-result") {
-        parts.push(`[Tool Result (${p.toolName})]: ${summarizeToolResultOutput(p.output)}`);
+        parts.push(`[Tool Result (${p.toolName})]: ${summarizeToolResultOutput(p.output, maxTool)}`);
       }
     }
-    return `[Assistant]\n${parts.join("\n")}`;
-  }
-  // role === "tool"
-  const parts: string[] = [];
-  for (const p of msg.content) {
-    if (p.type === "tool-result") {
-      parts.push(`[Tool Result (${p.toolName}, id=${p.toolCallId})]:\n${summarizeToolResultOutput(p.output)}`);
+    formatted = `[Assistant]\n${parts.join("\n")}`;
+  } else {
+    // role === "tool"
+    const parts: string[] = [];
+    for (const p of msg.content) {
+      if (p.type === "tool-result") {
+        parts.push(
+          `[Tool Result (${p.toolName}, id=${p.toolCallId})]:\n${summarizeToolResultOutput(p.output, maxTool)}`,
+        );
+      }
     }
+    formatted = parts.join("\n");
   }
-  return parts.join("\n");
+
+  return options?.maxMessageChars ? truncateMiddle(formatted, options.maxMessageChars) : formatted;
 }
 
 /**
  * Serializes a multi-turn OpenCode conversation into ACP content blocks when
  * starting a fresh ACP session mid-conversation (e.g. after cross-model switching,
- * session restart, or PsychoScript pause/resume).
+ * session restart, PsychoScript pause/resume, or background compaction).
+ *
+ * Enforces a strict character budget well below Antigravity's ~190 KB single-input
+ * truncation limit so the latest user/compaction instruction is NEVER truncated away.
  */
-export function buildHistoryReplayBlocks(messages: readonly LanguageModelV3Message[]): AcpContentBlock[] {
+export function buildHistoryReplayBlocks(
+  messages: readonly LanguageModelV3Message[],
+  options?: { isAuxiliary?: boolean; maxTotalChars?: number },
+): AcpContentBlock[] {
   if (messages.length === 0) {
     return [{ type: "text", text: "" }];
   }
@@ -252,27 +294,83 @@ export function buildHistoryReplayBlocks(messages: readonly LanguageModelV3Messa
     return userMessageToAcpBlocks(messages[0]!);
   }
 
+  const maxTotalChars = options?.maxTotalChars ?? MAX_REPLAY_TOTAL_CHARS;
   const last = messages[messages.length - 1]!;
   const prior = messages.slice(0, -1);
-  const transcript = prior.map(formatMessageAsTranscript).filter(Boolean).join("\n\n---\n\n");
 
+  const lastBlocks: AcpContentBlock[] =
+    last.role === "user"
+      ? userMessageToAcpBlocks(last)
+      : [
+          {
+            type: "text",
+            text: options?.isAuxiliary
+              ? formatMessageAsTranscript(last, {
+                  maxToolResultChars: MAX_HISTORICAL_TOOL_RESULT_CHARS,
+                })
+              : `${formatMessageAsTranscript(last, {
+                  maxToolResultChars: MAX_HISTORICAL_TOOL_RESULT_CHARS * 2,
+                })}\n\nPlease continue from this latest tool result.`,
+          },
+        ];
+
+  const lastChars = lastBlocks.reduce((acc, b) => acc + (b.text?.length ?? 0), 0);
+  const overheadChars = 512;
+  let remainingBudget = Math.max(4_000, maxTotalChars - lastChars - overheadChars);
+
+  // Preserve leading checkpoint/summary message if present, then pack newest prior messages first
+  const keptHead: string[] = [];
+  let startIdx = 0;
+  if (prior.length > 0) {
+    const firstFormatted = formatMessageAsTranscript(prior[0]!, {
+      maxToolResultChars: MAX_HISTORICAL_TOOL_RESULT_CHARS,
+      maxMessageChars: MAX_CHECKPOINT_CHARS,
+    });
+    if (firstFormatted.includes("<conversation-checkpoint>") || firstFormatted.includes("<summary>")) {
+      const capped = truncateMiddle(firstFormatted, Math.min(MAX_CHECKPOINT_CHARS, remainingBudget));
+      keptHead.push(capped);
+      remainingBudget = Math.max(0, remainingBudget - capped.length);
+      startIdx = 1;
+    }
+  }
+
+  const keptTail: string[] = [];
+  let omittedCount = 0;
+  for (let i = prior.length - 1; i >= startIdx; i--) {
+    const entry = formatMessageAsTranscript(prior[i]!, {
+      maxToolResultChars: MAX_HISTORICAL_TOOL_RESULT_CHARS,
+      maxMessageChars: MAX_HISTORICAL_MESSAGE_CHARS,
+    });
+    if (!entry) continue;
+    if (entry.length + 10 <= remainingBudget) {
+      keptTail.push(entry);
+      remainingBudget -= entry.length + 10;
+    } else {
+      omittedCount += i - startIdx + 1;
+      break;
+    }
+  }
+  keptTail.reverse();
+
+  const sections: string[] = [...keptHead];
+  if (omittedCount > 0) {
+    sections.push(`[... ${omittedCount} earlier messages omitted to fit context budget ...]`);
+  }
+  sections.push(...keptTail);
+
+  const transcript = sections.filter(Boolean).join("\n\n---\n\n");
   const blocks: AcpContentBlock[] = [];
   if (transcript) {
+    const footer = options?.isAuxiliary
+      ? "Follow the instruction below using the conversation history above."
+      : "Continue the conversation naturally based on the history above and the latest message below.";
     blocks.push({
       type: "text",
-      text: `<conversation_history>\n${transcript}\n</conversation_history>\n\nContinue the conversation naturally based on the history above and the latest message below.`,
+      text: `<conversation_history>\n${transcript}\n</conversation_history>\n\n${footer}`,
     });
   }
 
-  if (last.role === "user") {
-    blocks.push(...userMessageToAcpBlocks(last));
-  } else {
-    blocks.push({
-      type: "text",
-      text: `${formatMessageAsTranscript(last)}\n\nPlease continue from this latest tool result.`,
-    });
-  }
-
+  blocks.push(...lastBlocks);
   return blocks;
 }
 
