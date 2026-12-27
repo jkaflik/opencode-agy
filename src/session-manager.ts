@@ -640,14 +640,22 @@ export class SessionManager {
     }
   }
 
-  async closeBridgedSession(openCodeSessionId: string): Promise<void> {
+  async closeBridgedSession(
+    openCodeSessionId: string,
+    reason = "ACP session closed",
+  ): Promise<void> {
     const session = this.sessions.get(openCodeSessionId);
     if (!session) return;
     this.sessions.delete(openCodeSessionId);
     session.unsubscribeUpdates();
+    const activeTurn = session.activeTurn;
     session.activeTurn = null;
     session.bufferedEvents.length = 0;
-    this.mcpBridge.unregisterRoute(session.routeKey);
+    const err = new Error(reason);
+    this.mcpBridge.unregisterRoute(session.routeKey, err);
+    if (activeTurn) {
+      activeTurn.onError(err);
+    }
     await this.acpClient.closeSession(session.acpSessionId);
   }
 
@@ -674,7 +682,7 @@ export class SessionManager {
       this.cleanupTimer = null;
     }
     for (const key of [...this.sessions.keys()]) {
-      await this.closeBridgedSession(key);
+      await this.closeBridgedSession(key, "opencode-agy plugin reloaded or disposed");
     }
     await this.mcpBridge.dispose();
     await this.acpClient.dispose();
