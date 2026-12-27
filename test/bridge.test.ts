@@ -59,6 +59,9 @@ describe("agent-setup", () => {
       const imgContent = fs.readFileSync(imgPath, "utf8");
       assert.equal(imgContent, buildImageBridgeAgentMarkdown());
       assert.match(imgContent, /generate_image/);
+      fs.writeFileSync(imgPath, "custom");
+      assert.throws(() => ensureImageBridgeAgent({ agentsDir: dir }), /Unmanaged/);
+      assert.equal(fs.readFileSync(imgPath, "utf8"), "custom");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -100,7 +100,7 @@ function buildOpenCodeModels(
     // Bust OpenCode's model cache cleanly on plugin reload
     settings: {
       baseURL: responsesBridge.baseUrl,
-      apiKey: responsesBridge.token,
+      apiKey: false,
       agyBridgeGeneration: generation,
     },
     headers: {
@@ -249,7 +249,7 @@ export default Plugin.define({
             package: "@opencode/ai/providers/openai-compatible/responses",
             settings: {
               baseURL: responsesBridgeEndpoint.baseUrl,
-              apiKey: responsesBridgeEndpoint.token,
+              apiKey: false,
             },
             headers: {
               "x-agy-token": responsesBridgeEndpoint.token,
@@ -265,22 +265,6 @@ export default Plugin.define({
             imageBridgeEndpoint,
           ) as any,
         });
-      });
-
-      yield* ctx.integration.transform((editor) => {
-        editor.method.update({
-          integrationID: PROVIDER_ID,
-          method: {
-            id: "agy-login",
-            type: "external",
-            label: "Antigravity Agent",
-          },
-        });
-        if (editor.get(PROVIDER_ID)) {
-          editor.update(PROVIDER_ID, (integration) => {
-            integration.name = "Antigravity Agent";
-          });
-        }
       });
 
       // Forward session ID & selected thinking variant into LanguageModelV3.doStream via headers

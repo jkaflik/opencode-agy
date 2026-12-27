@@ -568,7 +568,7 @@ export class ResponsesBridgeServer {
         ? authHeader.slice(7).trim()
         : "";
     const tokenHeader = req.headers["x-agy-token"];
-    const supplied = bearer || (typeof tokenHeader === "string" ? tokenHeader.trim() : "");
+    const supplied = typeof tokenHeader === "string" ? tokenHeader.trim() : bearer;
     if (!supplied) return false;
     const expected = Buffer.from(this.token);
     const actual = Buffer.from(supplied);
@@ -739,6 +739,7 @@ export class ResponsesBridgeServer {
       let incompleteReason: string | undefined;
       let midStreamError: { type: string; code: string; message: string } | null = null;
       let sawFinish = false;
+      let failureStatus = 502;
 
       if (wantStream) {
         res.writeHead(200, {
@@ -956,6 +957,7 @@ export class ResponsesBridgeServer {
           }
           case "error": {
             const classified = classifyAgyError(part.error);
+            failureStatus = classified.status;
             midStreamError = {
               type: classified.type,
               code: classified.code,
@@ -1039,9 +1041,8 @@ export class ResponsesBridgeServer {
         if (!res.writableEnded) {
           res.end();
         }
-      } else if (status === "failed" && outputItems.length === 0 && streamError) {
-        const classified = classifyAgyError(new Error(streamError.message));
-        this.sendJson(res, classified.status, { error: streamError });
+      } else if (status === "failed") {
+        this.sendJson(res, failureStatus, { error: streamError ?? classifyAgyError("failed") });
       } else {
         this.sendJson(res, 200, responseObject);
       }

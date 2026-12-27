@@ -235,7 +235,14 @@ export class McpBridgeServer {
     }
 
     const chunks: Buffer[] = [];
+    let size = 0;
     for await (const chunk of req) {
+      size += Buffer.byteLength(chunk);
+      if (size > 16 * 1024 * 1024) {
+        res.writeHead(413, { Connection: "close" });
+        res.end();
+        return;
+      }
       chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
     }
 
@@ -323,6 +330,11 @@ export class McpBridgeServer {
     sessionHeader: Record<string, string>,
   ): Promise<void> {
     const toolName = typeof params.name === "string" ? params.name : "";
+    if (!route.tools.some((tool) => tool.name === toolName)) {
+      res.writeHead(200, { "Content-Type": "application/json", ...sessionHeader });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, error: { code: -32602, message: "Unknown tool" } }));
+      return;
+    }
     const rawArgs =
       params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
         ? (params.arguments as Record<string, unknown>)

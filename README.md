@@ -6,6 +6,8 @@ Uses your existing local `agy login` session while keeping OpenCode in control o
 
 ## How It Works
 
+This gateway branch registers chat models through the native OpenCode Responses provider. Each plugin instance starts its own loopback listener with a random `x-agy-token`. Authentication with Google stays in the CLI on the gateway host. Clients must supply a stable, client-scoped `prompt_cache_key` or session header to resume tool calls. Suspended calls expire after the session idle timeout.
+
 - **No built-in `agy` workspace tools:** Runs `agy acp` with a managed global agent (`~/.gemini/config/agents/opencode-bridge.md`, `tools: []`), `--include-default-customizations=false`, and a fail-closed ACP permission guard that only approves `mcp_opencode_*` calls.
 - **Suspended MCP Tool Bridge:** Exposes OpenCode's live `options.tools` (including Code Mode `execute` and your MCP servers) over a local per-session Streamable HTTP MCP endpoint with `_meta["antigravity/alwaysLoad"] = true`. When the model calls a tool, the MCP request suspends on a deferred promise while OpenCode executes the tool natively, then resumes the same ACP turn with prompt cache intact.
 - **Long-running tool heartbeats:** Automatically streams MCP `notifications/progress` over SSE while waiting on OpenCode tool execution or user approval.

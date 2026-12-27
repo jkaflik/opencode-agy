@@ -272,7 +272,7 @@ export class AcpClient {
         (o) => o.kind === "reject_once" || o.kind === "reject_always" || o.optionId === "deny",
       );
 
-      const selected = isAllowed ? allowOpt ?? options[0] : rejectOpt ?? options[0];
+      const selected = isAllowed ? allowOpt : rejectOpt;
       this.sendRaw({
         jsonrpc: "2.0",
         id,

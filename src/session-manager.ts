@@ -317,7 +317,7 @@ export class SessionManager {
     const now = Date.now();
 
     for (const [key, session] of this.sessions) {
-      if (session.activePrompt || session.activeTurn) continue;
+      if (session.activeTurn) continue;
       if (now - session.lastActivityAt > this.options.sessionIdleTimeoutMs) {
         await this.closeBridgedSession(key);
       }
@@ -484,7 +484,7 @@ export class SessionManager {
 
     const session = await this.createBridgedSession({
       openCodeSessionId,
-      ephemeral: isAuxiliary,
+      ephemeral: isAuxiliary || !(headers["x-opencode-session-id"] || headers["X-OpenCode-Session-Id"]),
       cwd,
       functionTools,
       systemPromptAppend,
@@ -525,7 +525,7 @@ export class SessionManager {
     toolsHash: string;
     targetAcpModelId: string;
   }): Promise<BridgedSession> {
-    const routeKey = `${params.openCodeSessionId}-${crypto.randomUUID().slice(0, 8)}`;
+    const routeKey = crypto.randomUUID();
 
     // Placeholder session reference so MCP callback can dispatch immediately
     let sessionRef: BridgedSession | null = null;
@@ -782,7 +782,7 @@ export class SessionManager {
           oldestKey = key;
         }
       }
-      if (!oldestKey) break;
+      if (!oldestKey) throw new Error("No capacity for another ACP session");
       await this.closeBridgedSession(oldestKey);
     }
   }

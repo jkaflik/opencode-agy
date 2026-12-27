@@ -75,10 +75,10 @@ export function ensureBridgeAgent(options?: {
     }
     // Only overwrite if we manage it (or file was empty)
     if (existing.trim().length > 0 && !existing.includes(AGENT_MARKER)) {
-      return targetPath;
+      throw new Error("Unmanaged bridge agent");
     }
-  } catch {
-    // File does not exist yet
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 
   fs.writeFileSync(targetPath, desired, "utf8");
@@ -101,10 +101,10 @@ export function ensureImageBridgeAgent(options?: {
       return targetPath;
     }
     if (existing.trim().length > 0 && !existing.includes(AGENT_MARKER)) {
-      return targetPath;
+      throw new Error("Unmanaged image bridge agent");
     }
-  } catch {
-    // File does not exist yet
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 
   fs.writeFileSync(targetPath, desired, "utf8");

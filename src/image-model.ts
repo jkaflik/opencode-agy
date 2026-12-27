@@ -362,13 +362,15 @@ export class NanoBananaGenerator {
       throw new Error("Image generation prompt must not be empty");
     }
 
-    const count = Math.max(1, Math.min(4, input.n ?? 1));
+    if (this.activeCalls >= 4) throw new Error("No capacity for image generation");
+    const count = Number.isInteger(input.n) ? Math.max(1, Math.min(4, input.n!)) : 1;
     const aspectRatio = inferAspectRatio(input.aspectRatio, input.size);
     const cwd = input.cwd || this.defaultCwd;
 
     // Materialize any binary/base64 reference files to a temp folder for `generate_image` ImagePaths
     let tempInputDir: string | null = null;
     const referencePaths: string[] = [];
+    this.activeCalls += 1;
 
     try {
       for (const p of input.inputImagePaths ?? []) {
@@ -403,7 +405,6 @@ export class NanoBananaGenerator {
         }
       }
 
-      this.activeCalls += 1;
       this.lastActivityAt = Date.now();
 
       await this.acpClient.ensureStarted();
@@ -719,9 +720,14 @@ export class ImageBridgeServer {
     if (Array.isArray(payload.images)) {
       for (const img of payload.images) {
         if (typeof img?.data === "string" && img.data.length > 0) {
+          const data = img.data.replace(/^data:image\/(?:jpeg|png|webp);base64,/i, "");
+          if (!hasValidImageMagic(Buffer.from(data.slice(0, 16), "base64"))) {
+            this.sendJson(res, 400, { error: { message: "Unsupported reference image" } });
+            return;
+          }
           inputFiles.push({
             type: "file",
-            data: img.data,
+            data,
             mediaType:
               typeof img.mediaType === "string" && img.mediaType
                 ? img.mediaType
