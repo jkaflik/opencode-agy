@@ -7,7 +7,6 @@ import {
   NanoBananaGenerator,
 } from "./image-model.ts";
 import { AgyLanguageModel } from "./language-model.ts";
-import { ResponsesBridgeServer } from "./responses-bridge.ts";
 import { SessionManager } from "./session-manager.ts";
 import {
   IMAGE_MODEL_ID,
@@ -37,7 +36,6 @@ export {
 export { model as createAgyImageProviderModel } from "./image-provider.ts";
 export { AgyLanguageModel } from "./language-model.ts";
 export { McpBridgeServer } from "./mcp-bridge.ts";
-export { ResponsesBridgeServer, classifyAgyError } from "./responses-bridge.ts";
 export { ModelCatalog, parseAcpModelCatalog } from "./model-catalog.ts";
 export { SessionManager } from "./session-manager.ts";
 export * from "./types.ts";
@@ -86,7 +84,6 @@ export function createAgy(options: AgyProviderOptions = {}): AgyProvider {
 function buildOpenCodeModels(
   models: readonly AgyModelSpec[],
   generation: string,
-  responsesBridge: { baseUrl: string; token: string },
   imageBridge: { baseUrl: string; token: string } | null,
 ): any[] {
   const entries: any[] = models.map((m) => ({
@@ -96,29 +93,15 @@ function buildOpenCodeModels(
     type: "chat",
     family: m.family,
     name: m.name,
-    package: "@opencode/ai/providers/openai-compatible/responses",
-    // Bust OpenCode's model cache cleanly on plugin reload
-    settings: {
-      baseURL: responsesBridge.baseUrl,
-      apiKey: responsesBridge.token,
-      agyBridgeGeneration: generation,
-    },
-    headers: {
-      "x-agy-token": responsesBridge.token,
-    },
+    package: `aisdk:${PROVIDER_ID}`,
+    // Bust OpenCode's LanguageModelV3 cache cleanly on plugin reload
+    settings: { agyBridgeGeneration: generation },
     capabilities: {
       tools: true,
       input: ["text", "image"],
       output: ["text"],
     },
-    compatibility: {
-      supportsPromptCacheKey: true,
-    },
-    variants: m.variants.map((v) => ({
-      id: v.id,
-      settings: { reasoningEffort: v.id },
-      headers: { "x-opencode-variant": v.id },
-    })),
+    variants: m.variants.map((v) => ({ id: v.id })),
     time: { released: 0 },
     cost: [],
     status: "active",
@@ -204,8 +187,6 @@ export default Plugin.define({
         },
       );
 
-      const responsesBridgeServer = new ResponsesBridgeServer(manager);
-
       const imageGenerator = enableImageGeneration
         ? new NanoBananaGenerator({
             ...opts,
@@ -220,7 +201,6 @@ export default Plugin.define({
       yield* Effect.addFinalizer(() =>
         Effect.promise(async () => {
           await Promise.all([
-            responsesBridgeServer.close(),
             manager.dispose(),
             imageBridgeServer ? imageBridgeServer.close() : Promise.resolve(),
             imageGenerator ? imageGenerator.dispose() : Promise.resolve(),
@@ -228,9 +208,6 @@ export default Plugin.define({
         }),
       );
 
-      const responsesBridgeEndpoint = yield* Effect.promise(() =>
-        responsesBridgeServer.start(),
-      );
       const imageBridgeEndpoint = imageBridgeServer
         ? yield* Effect.promise(() => imageBridgeServer.start())
         : null;
@@ -244,24 +221,14 @@ export default Plugin.define({
         editor.add({
           info: {
             id: PROVIDER_ID as any,
+            integrationID: PROVIDER_ID as any,
             name: "Antigravity Agent",
-            activation: "enabled",
-            package: "@opencode/ai/providers/openai-compatible/responses",
-            settings: {
-              baseURL: responsesBridgeEndpoint.baseUrl,
-              apiKey: responsesBridgeEndpoint.token,
-            },
-            headers: {
-              "x-agy-token": responsesBridgeEndpoint.token,
-            },
-            compatibility: {
-              supportsPromptCacheKey: true,
-            },
+            activation: "auto",
+            package: `aisdk:${PROVIDER_ID}`,
           } as any,
           models: buildOpenCodeModels(
             manager.catalog.getModels(),
             generation,
-            responsesBridgeEndpoint,
             imageBridgeEndpoint,
           ) as any,
         });
@@ -282,6 +249,30 @@ export default Plugin.define({
           });
         }
       });
+
+      yield* ctx.aisdk.hook(
+        "sdk",
+        (input) =>
+          Effect.sync(() => {
+            input.sdk = {
+              languageModel: (id: string) => new AgyLanguageModel(id, manager),
+              ...(imageGenerator
+                ? { imageModel: (id: string) => new AgyImageModel(id, imageGenerator) }
+                : {}),
+            };
+          }),
+        { providerID: PROVIDER_ID as any },
+      );
+
+      yield* ctx.aisdk.hook(
+        "language",
+        (input) =>
+          Effect.sync(() => {
+            const id = String(input.model.modelID ?? input.model.id);
+            input.language = new AgyLanguageModel(id, manager);
+          }),
+        { providerID: PROVIDER_ID as any },
+      );
 
       // Forward session ID & selected thinking variant into LanguageModelV3.doStream via headers
       yield* ctx.session.hook(

@@ -13,7 +13,6 @@ import type {
   SharedV3Warning,
 } from "@ai-sdk/provider";
 import { AcpClient, type AcpSessionUpdate } from "./acp-client.ts";
-import { classifyAgyError } from "./responses-bridge.ts";
 import {
   IMAGE_BRIDGE_AGENT_NAME,
   IMAGE_MODEL_ID,
@@ -249,55 +248,14 @@ function extractImagePathsFromText(text: string): string[] {
   return [...new Set(found)];
 }
 
-function hasValidImageMagic(bytes: Uint8Array): boolean {
-  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
-    return true;
-  }
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return true;
-  }
-  if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function getSessionBrainDir(acpSessionId: string): string {
-  return path.join(
+async function scanBrainDirForImages(acpSessionId: string): Promise<string[]> {
+  const brainDir = path.join(
     os.homedir(),
     ".gemini",
     "antigravity-cli",
     "brain",
     acpSessionId,
   );
-}
-
-function resolveVerifiedBrainArtifactPath(candidatePath: string, acpSessionId: string): string | null {
-  try {
-    const brainDir = getSessionBrainDir(acpSessionId);
-    const realBrainDir = fs.realpathSync(brainDir);
-    const lstat = fs.lstatSync(candidatePath);
-    if (!lstat.isFile() || lstat.isSymbolicLink()) return null;
-    const realCandidate = fs.realpathSync(candidatePath);
-    if (!realCandidate.startsWith(realBrainDir + path.sep)) return null;
-    return realCandidate;
-  } catch {
-    return null;
-  }
-}
-
-async function scanBrainDirForImages(acpSessionId: string): Promise<string[]> {
-  const brainDir = getSessionBrainDir(acpSessionId);
   try {
     const entries = await fsp.readdir(brainDir, { withFileTypes: true });
     const files: Array<{ fullPath: string; mtimeMs: number }> = [];
@@ -475,30 +433,29 @@ export class NanoBananaGenerator {
           { type: "text", text: instructions.join("\n") },
         ]);
 
-        // Collect candidate file paths from tool output, model JSON reply, and brain directory fallback.
-        // Only accept regular non-symlink image files inside this session's brain directory.
+        // Collect candidate file paths from tool output, model JSON reply, and brain directory fallback
         const candidates = [
           ...observedToolPaths,
           ...extractImagePathsFromText(replyText),
         ];
         const existingPaths: string[] = [];
         for (const p of new Set(candidates)) {
-          const verified = resolveVerifiedBrainArtifactPath(p, sessionId);
-          if (verified) existingPaths.push(verified);
+          if (fs.existsSync(p)) existingPaths.push(p);
         }
         if (existingPaths.length === 0) {
           const scanned = await scanBrainDirForImages(sessionId);
-          for (const p of scanned) {
-            const verified = resolveVerifiedBrainArtifactPath(p, sessionId);
-            if (verified) existingPaths.push(verified);
-          }
+          existingPaths.push(...scanned);
+        }
+
+        if (existingPaths.length === 0) {
+          throw new Error(
+            `Nano Banana did not produce an image file. Agent reply: ${replyText.slice(0, 300)}`,
+          );
         }
 
         const artifacts: GeneratedImageArtifact[] = [];
-        for (const filePath of existingPaths) {
-          if (artifacts.length >= count) break;
+        for (const filePath of existingPaths.slice(0, count)) {
           const bytes = new Uint8Array(await fsp.readFile(filePath));
-          if (!hasValidImageMagic(bytes)) continue;
           const meta = detectImageMeta(bytes, filePath);
           artifacts.push({
             bytes,
@@ -508,10 +465,6 @@ export class NanoBananaGenerator {
             width: meta.width,
             height: meta.height,
           });
-        }
-
-        if (artifacts.length === 0) {
-          throw new Error("Nano Banana did not produce a valid image artifact");
         }
 
         return {
@@ -600,19 +553,7 @@ export class ImageBridgeServer {
     }
 
     const server = http.createServer((req, res) => {
-      void this.handleRequest(req, res).catch(() => {
-        if (!res.headersSent && !res.writableEnded) {
-          this.sendJson(res, 500, {
-            error: {
-              type: "server_error",
-              code: "server_error",
-              message: "Image bridge request failed",
-            },
-          });
-        } else if (!res.writableEnded) {
-          res.end();
-        }
-      });
+      void this.handleRequest(req, res);
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -652,56 +593,14 @@ export class ImageBridgeServer {
       return;
     }
 
-    const contentLength = Number(req.headers["content-length"]);
-    if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BRIDGE_BODY_BYTES) {
-      req.resume();
-      this.sendJson(res, 413, {
-        error: {
-          type: "invalid_request_error",
-          code: "request_too_large",
-          message: "Request body exceeds maximum size",
-        },
-      });
-      return;
-    }
-
-    let rawBody: string;
-    try {
-      rawBody = await this.readBody(req);
-    } catch (err) {
-      const tooLarge = (err as { code?: string })?.code === "PAYLOAD_TOO_LARGE";
-      this.sendJson(res, tooLarge ? 413 : 400, {
-        error: {
-          type: "invalid_request_error",
-          code: tooLarge ? "request_too_large" : "invalid_request",
-          message: tooLarge
-            ? "Request body exceeds maximum size"
-            : "Failed to read request body",
-        },
-      });
-      return;
-    }
-
     let payload: ImageBridgeRequestPayload;
     try {
-      const parsed: unknown = JSON.parse(rawBody);
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        this.sendJson(res, 400, {
-          error: {
-            type: "invalid_request_error",
-            code: "invalid_json",
-            message: "Request body must be a JSON object",
-          },
-        });
-        return;
-      }
-      payload = parsed as ImageBridgeRequestPayload;
-    } catch {
+      const rawBody = await this.readBody(req);
+      payload = JSON.parse(rawBody) as ImageBridgeRequestPayload;
+    } catch (err) {
       this.sendJson(res, 400, {
         error: {
-          type: "invalid_request_error",
-          code: "invalid_json",
-          message: "Invalid JSON request body",
+          message: err instanceof Error ? err.message : "Invalid JSON request body",
         },
       });
       return;
@@ -737,7 +636,7 @@ export class ImageBridgeServer {
         abortController.abort();
       }
     };
-    res.once("close", onClose);
+    req.once("close", onClose);
 
     try {
       const result = await this.generator.generate({
@@ -763,18 +662,15 @@ export class ImageBridgeServer {
           : undefined,
       });
     } catch (err) {
-      const classified = classifyAgyError(err);
+      const message = err instanceof Error ? err.message : String(err);
+      const isTransientCapacity =
+        /\b503\b|no capacity|overloaded|rate limit|\b429\b/i.test(message);
+      const status = isTransientCapacity ? 503 : 500;
       if (!res.writableEnded) {
-        this.sendJson(res, classified.status, {
-          error: {
-            type: classified.type,
-            code: classified.code,
-            message: classified.message,
-          },
-        });
+        this.sendJson(res, status, { error: { message } });
       }
     } finally {
-      res.off("close", onClose);
+      req.off("close", onClose);
     }
   }
 
@@ -782,26 +678,16 @@ export class ImageBridgeServer {
     return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
       let total = 0;
-      let overflow = false;
       req.on("data", (chunk: Buffer) => {
-        if (overflow) return;
         total += chunk.length;
         if (total > MAX_IMAGE_BRIDGE_BODY_BYTES) {
-          overflow = true;
-          chunks.length = 0;
+          reject(new Error("Request body exceeds maximum size"));
+          req.destroy();
           return;
         }
         chunks.push(chunk);
       });
-      req.on("end", () => {
-        if (overflow) {
-          const err = new Error("Request body exceeds maximum size") as Error & { code?: string };
-          err.code = "PAYLOAD_TOO_LARGE";
-          reject(err);
-          return;
-        }
-        resolve(Buffer.concat(chunks).toString("utf8"));
-      });
+      req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
       req.on("error", reject);
     });
   }
