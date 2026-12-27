@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider";
+import { Effect } from "effect";
 import {
   buildBridgeAgentMarkdown,
   buildImageBridgeAgentMarkdown,
@@ -11,10 +12,12 @@ import {
   ensureImageBridgeAgent,
 } from "../src/agent-setup.ts";
 import {
+  ImageBridgeServer,
   detectImageMeta,
   inferAspectRatio,
   pickNonOverwritePath,
 } from "../src/image-model.ts";
+import { model as createAgyImageProviderModel } from "../src/image-provider.ts";
 import { createAgy } from "../src/index.ts";
 import { McpBridgeServer } from "../src/mcp-bridge.ts";
 import { ModelCatalog, parseAcpModelCatalog } from "../src/model-catalog.ts";
@@ -23,7 +26,11 @@ import {
   buildSystemPromptAppend,
   convertToolResultOutput,
 } from "../src/prompt-converter.ts";
-import { computeStepUsageDelta } from "../src/session-manager.ts";
+import {
+  appendTrailingUserMessagesToToolResult,
+  computeStepUsageDelta,
+  extractMidTurnToolContinuation,
+} from "../src/session-manager.ts";
 
 describe("agent-setup", () => {
   it("creates and idempotently preserves managed bridge agent markdown", () => {
@@ -308,6 +315,177 @@ describe("mcp-bridge", () => {
       assert.equal((capturedCall as any).toolName, "execute");
     } finally {
       await bridge.dispose();
+    }
+  });
+});
+
+describe("mid-turn synthetic / trailing user message continuation", () => {
+  it("preserves trailing background-result user messages after a suspended tool result", () => {
+    const prompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "Run diagnostics" }] },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "call_read_1",
+            toolName: "read",
+            input: { path: "foo.txt" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call_read_1",
+            toolName: "read",
+            output: { type: "text", value: "file contents" },
+          },
+        ],
+      },
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: '<background-result kind="shell" id="sh_1" state="completed">Exit code: 1</background-result>',
+          },
+        ],
+      },
+    ];
+
+    const cont = extractMidTurnToolContinuation(prompt, ["call_read_1"]);
+    assert.equal(cont.matchingResults.length, 1);
+    assert.equal(cont.matchingResults[0]!.toolCallId, "call_read_1");
+    assert.equal(cont.trailingUserMessages.length, 1);
+    assert.equal(cont.lastTrailingUserIndex, 3);
+
+    const combined = appendTrailingUserMessagesToToolResult(
+      convertToolResultOutput(cont.matchingResults[0]!.output),
+      cont.trailingUserMessages,
+    );
+    const joinedText = combined.content
+      .filter((c) => c.type === "text")
+      .map((c) => c.text)
+      .join("");
+    assert.match(joinedText, /file contents/);
+    assert.match(joinedText, /Exit code: 1/);
+  });
+
+  it("does not match stale tool results behind a newer assistant message", () => {
+    const prompt: LanguageModelV3Prompt = [
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call_old",
+            toolName: "read",
+            output: { type: "text", value: "old" },
+          },
+        ],
+      },
+      { role: "assistant", content: [{ type: "text", text: "done" }] },
+      { role: "user", content: [{ type: "text", text: "next turn" }] },
+    ];
+
+    const cont = extractMidTurnToolContinuation(prompt, ["call_old"]);
+    assert.equal(cont.matchingResults.length, 0);
+    assert.equal(cont.trailingUserMessages.length, 0);
+  });
+});
+
+describe("native OpenCode image provider and loopback ImageBridgeServer", () => {
+  it("enforces token auth, serializes reference images, and decodes base64 output", async () => {
+    const fakePng = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x10,
+    ]);
+    let seenInput: any = null;
+    const stubGenerator = {
+      async generate(input: any) {
+        seenInput = input;
+        return {
+          images: [
+            {
+              bytes: fakePng,
+              sourcePath: "/tmp/fake.png",
+              mimeType: "image/png",
+              extension: ".png",
+              width: 32,
+              height: 16,
+            },
+          ],
+          usage: { inputTokens: 120, outputTokens: 15 },
+        };
+      },
+    };
+
+    const server = new ImageBridgeServer(stubGenerator as any);
+    const { baseUrl, token } = await server.start();
+
+    try {
+      // 1. Unauthorized request is rejected
+      const unauth = await fetch(`${baseUrl}/generate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "banana" }),
+      });
+      assert.equal(unauth.status, 401);
+
+      // 2. Native OpenCode image provider builds valid inline protocol request & decodes response
+      const providerModel = createAgyImageProviderModel("nano-banana", {
+        baseURL: baseUrl,
+        headers: { "x-agy-image-token": token },
+      });
+      assert.equal(providerModel.kind, "image");
+      assert.equal(providerModel.provider, "agy");
+      assert.equal(providerModel.auth.type, "none");
+
+      const encoded = Effect.runSync(
+        providerModel.api.protocol.body.from({
+          prompt: "yellow banana icon",
+          n: 1,
+          aspect: "16:9",
+          images: [
+            {
+              mediaType: "image/png",
+              source: { type: "bytes", data: fakePng, mediaType: "image/png" },
+            },
+          ],
+        }),
+      );
+      assert.equal(encoded.type, "json");
+
+      const res = await fetch(`${baseUrl}${providerModel.api.path}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(providerModel.options?.http?.headers ?? {}),
+        },
+        body: JSON.stringify(encoded.value),
+      });
+      assert.equal(res.status, 200);
+      const bodyJson = await res.json();
+
+      const decoded = Effect.runSync(
+        providerModel.api.protocol.response.decode({
+          json: Effect.succeed(bodyJson),
+        }),
+      );
+      assert.equal(decoded.images.length, 1);
+      assert.equal(decoded.images[0]!.source.type, "base64");
+      assert.equal(decoded.images[0]!.mediaType, "image/png");
+      assert.equal(decoded.images[0]!.info?.width, 32);
+      assert.equal(decoded.usage?.inputTokens, 120);
+      assert.equal(seenInput.prompt, "yellow banana icon");
+      assert.equal(seenInput.aspectRatio, "16:9");
+      assert.equal(seenInput.inputFiles.length, 1);
+    } finally {
+      await server.close();
     }
   });
 });

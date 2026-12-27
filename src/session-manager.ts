@@ -2,10 +2,16 @@ import crypto from "node:crypto";
 import type {
   LanguageModelV3CallOptions,
   LanguageModelV3FunctionTool,
+  LanguageModelV3Message,
   LanguageModelV3ToolResultPart,
 } from "@ai-sdk/provider";
 import { AcpClient, type AcpSessionUpdate } from "./acp-client.ts";
-import { McpBridgeServer, type IncomingBridgeToolCall } from "./mcp-bridge.ts";
+import {
+  McpBridgeServer,
+  type IncomingBridgeToolCall,
+  type McpToolContentBlock,
+  type McpToolResult,
+} from "./mcp-bridge.ts";
 import { ModelCatalog } from "./model-catalog.ts";
 import {
   buildHistoryReplayBlocks,
@@ -110,6 +116,116 @@ export function computeStepUsageDelta(
   };
 }
 
+export interface MidTurnToolContinuation {
+  matchingResults: LanguageModelV3ToolResultPart[];
+  trailingUserMessages: LanguageModelV3Message[];
+  lastTrailingUserIndex: number;
+}
+
+/**
+ * Extracts pending MCP tool results from the tail of OpenCode's message list along
+ * with any trailing `user` messages OpenCode injected AFTER those tool results
+ * (e.g. `<background-result>` synthetic notifications from background shells/images/subagents,
+ * or mid-turn user steering messages).
+ */
+export function extractMidTurnToolContinuation(
+  messages: readonly LanguageModelV3Message[],
+  pendingIds: readonly string[],
+): MidTurnToolContinuation {
+  if (pendingIds.length === 0) {
+    return { matchingResults: [], trailingUserMessages: [], lastTrailingUserIndex: -1 };
+  }
+
+  const wanted = new Set(pendingIds);
+  const matched: LanguageModelV3ToolResultPart[] = [];
+  let highestMatchedToolIndex = -1;
+
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]!;
+    if (msg.role === "tool") {
+      for (const part of msg.content) {
+        if (part.type === "tool-result" && wanted.has(part.toolCallId)) {
+          matched.push(part);
+          wanted.delete(part.toolCallId);
+          if (highestMatchedToolIndex === -1) {
+            highestMatchedToolIndex = i;
+          }
+        }
+      }
+    } else if (msg.role === "user" && matched.length === 0) {
+      // Allow trailing synthetic/user notifications after the tool result(s)
+      continue;
+    } else {
+      break;
+    }
+  }
+
+  if (matched.length === 0 || highestMatchedToolIndex === -1) {
+    return { matchingResults: [], trailingUserMessages: [], lastTrailingUserIndex: -1 };
+  }
+
+  const trailingUserMessages: LanguageModelV3Message[] = [];
+  let lastTrailingUserIndex = -1;
+  for (let i = highestMatchedToolIndex + 1; i < messages.length; i++) {
+    const msg = messages[i]!;
+    if (msg.role === "user") {
+      trailingUserMessages.push(msg);
+      lastTrailingUserIndex = i;
+    }
+  }
+
+  // Preserve chronological order for multi-tool batches
+  matched.reverse();
+
+  return {
+    matchingResults: matched,
+    trailingUserMessages,
+    lastTrailingUserIndex,
+  };
+}
+
+/**
+ * Appends trailing mid-turn OpenCode user/synthetic messages to a resolved MCP tool result
+ * so the live ACP session sees background shell/image completions and mid-turn steering
+ * immediately without resetting the ACP session or losing prompt cache.
+ */
+export function appendTrailingUserMessagesToToolResult(
+  result: McpToolResult,
+  trailingUsers: readonly LanguageModelV3Message[],
+): McpToolResult {
+  if (trailingUsers.length === 0) return result;
+
+  const extraBlocks: McpToolContentBlock[] = [
+    {
+      type: "text",
+      text: "\n\n[OpenCode message(s) received while executing this tool — read and act on them immediately]\n",
+    },
+  ];
+
+  for (let i = 0; i < trailingUsers.length; i++) {
+    if (i > 0) {
+      extraBlocks.push({ type: "text", text: "\n---\n" });
+    }
+    const acpBlocks = userMessageToAcpBlocks(trailingUsers[i]!);
+    for (const block of acpBlocks) {
+      if (block.type === "text" && block.text !== undefined) {
+        extraBlocks.push({ type: "text", text: block.text });
+      } else if (block.type === "image" && block.data && block.mimeType) {
+        extraBlocks.push({
+          type: "image",
+          data: block.data,
+          mimeType: block.mimeType,
+        });
+      }
+    }
+  }
+
+  return {
+    ...result,
+    content: [...result.content, ...extraBlocks],
+  };
+}
+
 interface BridgedSession {
   openCodeSessionId: string;
   ephemeral: boolean;
@@ -124,6 +240,8 @@ interface BridgedSession {
 
   /** Tracks messages already present inside the live ACP session for warm follow-up detection. */
   pendingNonSystemLen: number;
+  pendingLastUserIndex: number;
+  pendingLastUserDigest: string;
   lastSyncedNonSystemLen: number;
   lastSyncedUserIndex: number;
   lastSyncedUserDigest: string;
@@ -282,18 +400,33 @@ export class SessionManager {
     // ------------------------------------------------------------------
     if (existing && existing.activePrompt) {
       const pendingIds = this.mcpBridge.getPendingToolCallIds(existing.routeKey);
-      const matchingResults = this.extractMatchingToolResults(nonSystemMessages, pendingIds);
+      const continuation = extractMidTurnToolContinuation(nonSystemMessages, pendingIds);
 
-      if (matchingResults.length > 0) {
+      if (continuation.matchingResults.length > 0) {
         existing.lastActivityAt = Date.now();
         existing.pendingNonSystemLen = nonSystemMessages.length;
+        if (continuation.lastTrailingUserIndex >= 0) {
+          existing.pendingLastUserIndex = continuation.lastTrailingUserIndex;
+          existing.pendingLastUserDigest = digestMessage(
+            nonSystemMessages[continuation.lastTrailingUserIndex]!,
+          );
+        }
         this.attachTurn(existing, sink);
 
-        for (const part of matchingResults) {
+        const lastIdx = continuation.matchingResults.length - 1;
+        for (let i = 0; i < continuation.matchingResults.length; i++) {
+          const part = continuation.matchingResults[i]!;
+          let mcpResult = convertToolResultOutput(part.output);
+          if (i === lastIdx && continuation.trailingUserMessages.length > 0) {
+            mcpResult = appendTrailingUserMessagesToToolResult(
+              mcpResult,
+              continuation.trailingUserMessages,
+            );
+          }
           this.mcpBridge.resolveToolCall(
             existing.routeKey,
             part.toolCallId,
-            convertToolResultOutput(part.output),
+            mcpResult,
           );
         }
 
@@ -382,31 +515,6 @@ export class SessionManager {
     return this.makeAbortHandler(session, sink);
   }
 
-  private extractMatchingToolResults(
-    messages: readonly LanguageModelV3CallOptions["prompt"][number][],
-    pendingIds: readonly string[],
-  ): LanguageModelV3ToolResultPart[] {
-    if (pendingIds.length === 0) return [];
-    const wanted = new Set(pendingIds);
-    const matched: LanguageModelV3ToolResultPart[] = [];
-
-    // Scan from the tail of the message list so we grab the newest tool results
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const msg = messages[i]!;
-      if (msg.role === "tool") {
-        for (const part of msg.content) {
-          if (part.type === "tool-result" && wanted.has(part.toolCallId)) {
-            matched.push(part);
-            wanted.delete(part.toolCallId);
-          }
-        }
-      } else if (matched.length > 0) {
-        break;
-      }
-    }
-    return matched;
-  }
-
   private async createBridgedSession(params: {
     openCodeSessionId: string;
     ephemeral: boolean;
@@ -475,6 +583,8 @@ export class SessionManager {
       unsubscribeUpdates: () => {},
       lastActivityAt: Date.now(),
       pendingNonSystemLen: 0,
+      pendingLastUserIndex: -1,
+      pendingLastUserDigest: "",
       lastSyncedNonSystemLen: 0,
       lastSyncedUserIndex: -1,
       lastSyncedUserDigest: "",
@@ -578,6 +688,8 @@ export class SessionManager {
     lastUserDigest: string,
   ): void {
     session.pendingNonSystemLen = nonSystemLenBeforeReply;
+    session.pendingLastUserIndex = lastUserIndex;
+    session.pendingLastUserDigest = lastUserDigest;
     session.reportedTurnUsage = emptyUsageSnapshot();
     const promptPromise = this.acpClient
       .prompt(session.acpSessionId, blocks)
@@ -587,8 +699,8 @@ export class SessionManager {
         this.lastProcessActivityAt = Date.now();
         // Account for the assistant message OpenCode will append after finish
         session.lastSyncedNonSystemLen = session.pendingNonSystemLen + 1;
-        session.lastSyncedUserIndex = lastUserIndex;
-        session.lastSyncedUserDigest = lastUserDigest;
+        session.lastSyncedUserIndex = session.pendingLastUserIndex;
+        session.lastSyncedUserDigest = session.pendingLastUserDigest;
 
         const { delta, next } = computeStepUsageDelta(session.reportedTurnUsage, res.usage);
         session.reportedTurnUsage = next;
