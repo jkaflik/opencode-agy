@@ -275,6 +275,65 @@ export function formatMessageAsTranscript(
   return options?.maxMessageChars ? truncateMiddle(formatted, options.maxMessageChars) : formatted;
 }
 
+export const SYSTEM_UPDATE_PREFIX = "[OpenCode System Instruction Update]";
+
+/**
+ * OpenCode v2's AISDK message adapter (`ff`) drops mid-conversation `role: "system"`
+ * messages (Plan/Build agent switches, AGENTS.md diffs, Code Mode catalog updates)
+ * before `LanguageModelV3.doStream()` receives `options.prompt`.
+ *
+ * Converting them to `role: "user"` messages inside `ctx.session.hook("context")`
+ * preserves them intact for `opencode-agy` without mutating the initial system prompt.
+ */
+export function preserveMidConversationSystemMessages<T extends { role?: string; content?: unknown }>(
+  messages: readonly T[],
+): T[] {
+  let changed = false;
+  const result = messages.map((msg) => {
+    if (msg?.role !== "system") return msg;
+    let text = "";
+    if (typeof msg.content === "string") {
+      text = msg.content;
+    } else if (Array.isArray(msg.content)) {
+      text = msg.content
+        .filter((p: any) => p?.type === "text" && typeof p.text === "string")
+        .map((p: any) => p.text)
+        .join("\n");
+    }
+    text = text.trim();
+    if (!text) return msg;
+    changed = true;
+    const base: Record<string, unknown> = {
+      role: "user",
+      content: [{ type: "text", text: `${SYSTEM_UPDATE_PREFIX}\n${text}` }],
+    };
+    if ("id" in msg && (msg as any).id !== undefined) {
+      base.id = (msg as any).id;
+    }
+    return base as unknown as T;
+  });
+  return changed ? result : (messages as T[]);
+}
+
+export function buildActiveAgentModeNotice(agent: string): string {
+  const normalized = agent.trim();
+  if (!normalized) return "";
+  if (normalized.toLowerCase() === "plan") {
+    return [
+      "<opencode_active_agent>",
+      "Active OpenCode agent: plan (Plan mode).",
+      "Stay read-only and do not modify workspace files or ask subagents to modify files until the user switches agents.",
+      "</opencode_active_agent>",
+    ].join("\n");
+  }
+  return [
+    "<opencode_active_agent>",
+    `Active OpenCode agent: ${normalized} (NOT Plan mode).`,
+    `Any Plan mode instructions or read-only restrictions from the initial system prompt or earlier history are no longer active. Proceed with full ${normalized} capabilities.`,
+    "</opencode_active_agent>",
+  ].join("\n");
+}
+
 /**
  * Serializes a multi-turn OpenCode conversation into ACP content blocks when
  * starting a fresh ACP session mid-conversation (e.g. after cross-model switching,
@@ -285,7 +344,7 @@ export function formatMessageAsTranscript(
  */
 export function buildHistoryReplayBlocks(
   messages: readonly LanguageModelV3Message[],
-  options?: { isAuxiliary?: boolean; maxTotalChars?: number },
+  options?: { isAuxiliary?: boolean; maxTotalChars?: number; currentAgent?: string },
 ): AcpContentBlock[] {
   if (messages.length === 0) {
     return [{ type: "text", text: "" }];
@@ -368,6 +427,13 @@ export function buildHistoryReplayBlocks(
       type: "text",
       text: `<conversation_history>\n${transcript}\n</conversation_history>\n\n${footer}`,
     });
+  }
+
+  if (!options?.isAuxiliary && options?.currentAgent) {
+    const modeNotice = buildActiveAgentModeNotice(options.currentAgent);
+    if (modeNotice) {
+      blocks.push({ type: "text", text: modeNotice });
+    }
   }
 
   blocks.push(...lastBlocks);

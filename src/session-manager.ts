@@ -14,6 +14,8 @@ import {
 } from "./mcp-bridge.ts";
 import { ModelCatalog } from "./model-catalog.ts";
 import {
+  SYSTEM_UPDATE_PREFIX,
+  buildActiveAgentModeNotice,
   buildHistoryReplayBlocks,
   buildSystemPromptAppend,
   convertToolResultOutput,
@@ -235,6 +237,7 @@ interface BridgedSession {
   systemHash: string;
   toolsHash: string;
   currentAcpModelId: string;
+  currentAgent: string;
   unsubscribeUpdates: () => void;
   lastActivityAt: number;
 
@@ -376,6 +379,11 @@ export class SessionManager {
       ? `aux:${requestKind}:${rawSessionId}:${crypto.randomUUID().slice(0, 8)}`
       : rawSessionId;
     const variant = headers["x-opencode-variant"] || headers["X-OpenCode-Variant"] || undefined;
+    const currentAgent = (
+      headers["x-opencode-agent"] ||
+      headers["X-OpenCode-Agent"] ||
+      ""
+    ).trim();
     const targetAcpModelId = this.catalog.resolveAcpModelId(modelId, variant);
 
     const functionTools: LanguageModelV3FunctionTool[] = isAuxiliary
@@ -438,17 +446,22 @@ export class SessionManager {
     }
 
     // ------------------------------------------------------------------
-    // PATH 2: Warm follow-up user message on an existing idle ACP session
+    // PATH 2: Warm follow-up user message(s) on an existing idle ACP session
+    // (supports multiple trailing user messages, e.g. system instruction updates + user prompt)
     // ------------------------------------------------------------------
     const current = this.sessions.get(openCodeSessionId);
+    const trailingNewMessages =
+      current !== undefined && nonSystemMessages.length > current.lastSyncedNonSystemLen
+        ? nonSystemMessages.slice(current.lastSyncedNonSystemLen)
+        : [];
     const canReuseWarm =
       current !== undefined &&
       this.acpClient.isRunning() &&
       current.activePrompt === null &&
       current.systemHash === systemHash &&
       current.toolsHash === toolsHash &&
-      nonSystemMessages.length === current.lastSyncedNonSystemLen + 1 &&
-      nonSystemMessages[nonSystemMessages.length - 1]?.role === "user" &&
+      trailingNewMessages.length > 0 &&
+      trailingNewMessages.every((m) => m.role === "user") &&
       current.lastSyncedUserIndex >= 0 &&
       current.lastSyncedUserIndex < nonSystemMessages.length &&
       digestMessage(nonSystemMessages[current.lastSyncedUserIndex]!) ===
@@ -461,11 +474,30 @@ export class SessionManager {
         current.currentAcpModelId = targetAcpModelId;
       }
 
+      const blocks = trailingNewMessages.flatMap((m) => userMessageToAcpBlocks(m));
+      const agentChanged =
+        !isAuxiliary &&
+        Boolean(currentAgent) &&
+        Boolean(current.currentAgent) &&
+        currentAgent !== current.currentAgent;
+      const hasSystemUpdateBlock = blocks.some(
+        (b) => b.type === "text" && typeof b.text === "string" && b.text.includes(SYSTEM_UPDATE_PREFIX),
+      );
+      if (agentChanged && !hasSystemUpdateBlock) {
+        const modeNotice = buildActiveAgentModeNotice(currentAgent);
+        if (modeNotice) {
+          blocks.unshift({ type: "text", text: modeNotice });
+        }
+      }
+      if (currentAgent) {
+        current.currentAgent = currentAgent;
+      }
+
       const lastMsg = nonSystemMessages[nonSystemMessages.length - 1]!;
       this.attachTurn(current, sink);
       this.startAcpPrompt(
         current,
-        userMessageToAcpBlocks(lastMsg),
+        blocks,
         nonSystemMessages.length,
         nonSystemMessages.length - 1,
         digestMessage(lastMsg),
@@ -491,9 +523,13 @@ export class SessionManager {
       systemHash,
       toolsHash,
       targetAcpModelId,
+      currentAgent,
     });
 
-    const blocks = buildHistoryReplayBlocks(nonSystemMessages, { isAuxiliary });
+    const blocks = buildHistoryReplayBlocks(nonSystemMessages, {
+      isAuxiliary,
+      currentAgent: isAuxiliary ? undefined : currentAgent || undefined,
+    });
     let lastUserIndex = -1;
     let lastUserDigest = "";
     for (let i = nonSystemMessages.length - 1; i >= 0; i--) {
@@ -524,6 +560,7 @@ export class SessionManager {
     systemHash: string;
     toolsHash: string;
     targetAcpModelId: string;
+    currentAgent: string;
   }): Promise<BridgedSession> {
     const routeKey = `${params.openCodeSessionId}-${crypto.randomUUID().slice(0, 8)}`;
 
@@ -580,6 +617,7 @@ export class SessionManager {
       systemHash: params.systemHash,
       toolsHash: params.toolsHash,
       currentAcpModelId: params.targetAcpModelId || currentModelId,
+      currentAgent: params.currentAgent,
       unsubscribeUpdates: () => {},
       lastActivityAt: Date.now(),
       pendingNonSystemLen: 0,

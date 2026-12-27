@@ -22,9 +22,12 @@ import { createAgy } from "../src/index.ts";
 import { McpBridgeServer } from "../src/mcp-bridge.ts";
 import { ModelCatalog, parseAcpModelCatalog } from "../src/model-catalog.ts";
 import {
+  SYSTEM_UPDATE_PREFIX,
+  buildActiveAgentModeNotice,
   buildHistoryReplayBlocks,
   buildSystemPromptAppend,
   convertToolResultOutput,
+  preserveMidConversationSystemMessages,
 } from "../src/prompt-converter.ts";
 import {
   appendTrailingUserMessagesToToolResult,
@@ -372,6 +375,42 @@ describe("mid-turn synthetic / trailing user message continuation", () => {
       .join("");
     assert.match(joinedText, /file contents/);
     assert.match(joinedText, /Exit code: 1/);
+  });
+
+  it("preserves mid-conversation system instruction updates and includes active agent mode on replay", () => {
+    const rawMessages = [
+      { role: "user", content: [{ type: "text", text: "Plan this feature" }] },
+      { role: "assistant", content: [{ type: "text", text: "Here is the plan" }] },
+      {
+        id: "msg_sys_1",
+        role: "system",
+        content: [
+          {
+            type: "text",
+            text: "You are no longer the Plan agent, so you are NO LONGER in Plan mode.",
+          },
+        ],
+      },
+      { role: "user", content: [{ type: "text", text: "działaj" }] },
+    ];
+
+    const preserved = preserveMidConversationSystemMessages(rawMessages);
+    assert.equal(preserved[2]!.role, "user");
+    const sysText = (preserved[2]!.content as any)[0].text as string;
+    assert.ok(sysText.startsWith(SYSTEM_UPDATE_PREFIX));
+    assert.match(sysText, /NO LONGER in Plan mode/);
+
+    // Even if a long replay drops earlier messages, currentAgent notice prevents stale Plan mode
+    const longHistory: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "initial plan prompt" }] },
+      { role: "assistant", content: [{ type: "text", text: "x".repeat(8_000) }] },
+      { role: "user", content: [{ type: "text", text: "działaj" }] },
+    ];
+    const replay = buildHistoryReplayBlocks(longHistory, { currentAgent: "build" });
+    const replayText = replay.map((b) => b.text || "").join("\n");
+    assert.match(replayText, /<opencode_active_agent>/);
+    assert.match(replayText, /Active OpenCode agent: build \(NOT Plan mode\)/);
+    assert.match(buildActiveAgentModeNotice("plan"), /Plan mode/);
   });
 
   it("does not match stale tool results behind a newer assistant message", () => {
