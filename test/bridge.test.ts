@@ -13,6 +13,7 @@ import {
   buildSystemPromptAppend,
   convertToolResultOutput,
 } from "../src/prompt-converter.ts";
+import { computeStepUsageDelta } from "../src/session-manager.ts";
 
 describe("agent-setup", () => {
   it("creates and idempotently preserves managed bridge agent markdown", () => {
@@ -66,7 +67,7 @@ describe("model-catalog", () => {
     );
     assert.equal(neon.defaultAcpModelId, "gemini-4-neon-high");
 
-    const catalog = new ModelCatalog();
+    const catalog = new ModelCatalog({ persist: false });
     catalog.updateFromSessionNew({
       sessionId: "s1",
       models: {
@@ -148,6 +149,47 @@ describe("prompt-converter", () => {
     assert.ok(totalLen < 145_000, `Expected totalLen < 145000, got ${totalLen}`);
     assert.match(blocks[0]!.text!, /Keep this summary/);
     assert.equal(blocks[blocks.length - 1]!.text, "REQUIRED_COMPACTION_TEMPLATE_MARKER");
+  });
+
+  it("computes per-step token deltas from cumulative Antigravity turnUsage", () => {
+    const step1 = computeStepUsageDelta(
+      { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0 },
+      { inputTokens: 3880, cachedReadTokens: 0, cachedWriteTokens: 0, outputTokens: 178, thoughtTokens: 95 },
+    );
+    assert.deepEqual(step1.delta, {
+      inputTokens: 3880,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 0,
+      outputTokens: 178,
+      thoughtTokens: 95,
+      totalTokens: 4058,
+    });
+
+    const step2 = computeStepUsageDelta(step1.next, {
+      inputTokens: 6392,
+      cachedReadTokens: 1616,
+      cachedWriteTokens: 0,
+      outputTokens: 370,
+      thoughtTokens: 124,
+    });
+    assert.deepEqual(step2.delta, {
+      inputTokens: 4128,
+      cachedReadTokens: 1616,
+      cachedWriteTokens: 0,
+      outputTokens: 192,
+      thoughtTokens: 29,
+      totalTokens: 4320,
+    });
+
+    // Identical follow-up snapshot emits no duplicate usage
+    const dup = computeStepUsageDelta(step2.next, {
+      inputTokens: 6392,
+      cachedReadTokens: 1616,
+      cachedWriteTokens: 0,
+      outputTokens: 370,
+      thoughtTokens: 124,
+    });
+    assert.equal(dup.delta, undefined);
   });
 });
 

@@ -41,6 +41,75 @@ type BufferedEvent =
   | { kind: "finish"; stopReason: string; usage?: AcpUsage }
   | { kind: "error"; err: Error };
 
+interface CumulativeUsageSnapshot {
+  inputTokens: number;
+  outputTokens: number;
+  cachedReadTokens: number;
+  cachedWriteTokens: number;
+  thoughtTokens: number;
+}
+
+function emptyUsageSnapshot(): CumulativeUsageSnapshot {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedReadTokens: 0,
+    cachedWriteTokens: 0,
+    thoughtTokens: 0,
+  };
+}
+
+/**
+ * Antigravity's `turnUsage` is cumulative across all internal LLM calls inside a single
+ * ACP `session/prompt`, and its `inputTokens` field holds non-cached input tokens (separate
+ * from `cachedReadTokens` / `cachedWriteTokens`). Convert each snapshot into an exact
+ * per-step delta so OpenCode measures real context window occupancy instead of summing
+ * every tool step together.
+ */
+export function computeStepUsageDelta(
+  prev: CumulativeUsageSnapshot,
+  raw?: AcpUsage,
+): { delta?: AcpUsage; next: CumulativeUsageSnapshot } {
+  if (!raw) return { next: prev };
+
+  const curInput = Math.max(prev.inputTokens, raw.inputTokens ?? prev.inputTokens);
+  const curOutput = Math.max(prev.outputTokens, raw.outputTokens ?? prev.outputTokens);
+  const curCacheRead = Math.max(prev.cachedReadTokens, raw.cachedReadTokens ?? prev.cachedReadTokens);
+  const curCacheWrite = Math.max(prev.cachedWriteTokens, raw.cachedWriteTokens ?? prev.cachedWriteTokens);
+  const curThought = Math.max(prev.thoughtTokens, raw.thoughtTokens ?? prev.thoughtTokens);
+
+  const deltaNoCache = curInput - prev.inputTokens;
+  const deltaOutput = curOutput - prev.outputTokens;
+  const deltaCacheRead = curCacheRead - prev.cachedReadTokens;
+  const deltaCacheWrite = curCacheWrite - prev.cachedWriteTokens;
+  const deltaThought = curThought - prev.thoughtTokens;
+
+  const next: CumulativeUsageSnapshot = {
+    inputTokens: curInput,
+    outputTokens: curOutput,
+    cachedReadTokens: curCacheRead,
+    cachedWriteTokens: curCacheWrite,
+    thoughtTokens: curThought,
+  };
+
+  const totalInput = deltaNoCache + deltaCacheRead + deltaCacheWrite;
+  if (totalInput === 0 && deltaOutput === 0 && deltaThought === 0) {
+    return { next };
+  }
+
+  return {
+    next,
+    delta: {
+      inputTokens: totalInput,
+      cachedReadTokens: deltaCacheRead,
+      cachedWriteTokens: deltaCacheWrite,
+      outputTokens: deltaOutput,
+      thoughtTokens: deltaThought,
+      totalTokens: totalInput + deltaOutput,
+    },
+  };
+}
+
 interface BridgedSession {
   openCodeSessionId: string;
   ephemeral: boolean;
@@ -58,6 +127,9 @@ interface BridgedSession {
   lastSyncedNonSystemLen: number;
   lastSyncedUserIndex: number;
   lastSyncedUserDigest: string;
+
+  /** High-water mark of cumulative `turnUsage` already emitted within the active ACP prompt. */
+  reportedTurnUsage: CumulativeUsageSnapshot;
 
   /** Currently running ACP session/prompt promise (spans across suspended MCP tool turns!). */
   activePrompt: Promise<void> | null;
@@ -406,6 +478,7 @@ export class SessionManager {
       lastSyncedNonSystemLen: 0,
       lastSyncedUserIndex: -1,
       lastSyncedUserDigest: "",
+      reportedTurnUsage: emptyUsageSnapshot(),
       activePrompt: null,
       activeTurn: null,
       bufferedEvents: [],
@@ -444,7 +517,14 @@ export class SessionManager {
     if (update.sessionUpdate === "usage_update") {
       const meta = update._meta as { antigravity?: { turnUsage?: AcpUsage } } | undefined;
       if (meta?.antigravity?.turnUsage) {
-        this.emitToSession(session, { kind: "usage", usage: meta.antigravity.turnUsage });
+        const { delta, next } = computeStepUsageDelta(
+          session.reportedTurnUsage,
+          meta.antigravity.turnUsage,
+        );
+        session.reportedTurnUsage = next;
+        if (delta) {
+          this.emitToSession(session, { kind: "usage", usage: delta });
+        }
       }
     }
   }
@@ -498,6 +578,7 @@ export class SessionManager {
     lastUserDigest: string,
   ): void {
     session.pendingNonSystemLen = nonSystemLenBeforeReply;
+    session.reportedTurnUsage = emptyUsageSnapshot();
     const promptPromise = this.acpClient
       .prompt(session.acpSessionId, blocks)
       .then((res: AcpPromptResult) => {
@@ -509,10 +590,13 @@ export class SessionManager {
         session.lastSyncedUserIndex = lastUserIndex;
         session.lastSyncedUserDigest = lastUserDigest;
 
+        const { delta, next } = computeStepUsageDelta(session.reportedTurnUsage, res.usage);
+        session.reportedTurnUsage = next;
+
         this.emitToSession(session, {
           kind: "finish",
           stopReason: res.stopReason || "end_turn",
-          usage: res.usage,
+          usage: delta,
         });
         if (session.ephemeral) {
           void this.closeBridgedSession(session.openCodeSessionId);

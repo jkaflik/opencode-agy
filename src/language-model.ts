@@ -61,6 +61,22 @@ function mapStopReason(stopReason: string): LanguageModelV3FinishReason {
   }
 }
 
+function mergeUsage(prev: AcpUsage | undefined, next: AcpUsage | undefined): AcpUsage | undefined {
+  if (!next) return prev;
+  if (!prev) return next;
+  return {
+    inputTokens: next.inputTokens ?? prev.inputTokens,
+    cachedReadTokens: next.cachedReadTokens ?? prev.cachedReadTokens,
+    cachedWriteTokens: next.cachedWriteTokens ?? prev.cachedWriteTokens,
+    outputTokens: (prev.outputTokens ?? 0) + (next.outputTokens ?? 0),
+    thoughtTokens: (prev.thoughtTokens ?? 0) + (next.thoughtTokens ?? 0),
+    totalTokens:
+      (next.inputTokens ?? prev.inputTokens ?? 0) +
+      (prev.outputTokens ?? 0) +
+      (next.outputTokens ?? 0),
+  };
+}
+
 export class AgyLanguageModel implements LanguageModelV3 {
   readonly specificationVersion = "v3" as const;
   readonly provider = PROVIDER_ID;
@@ -118,7 +134,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
           safeEnqueue({
             type: "finish",
             finishReason,
-            usage: toV3Usage(usage ?? latestUsage),
+            usage: toV3Usage(mergeUsage(latestUsage, usage)),
           });
           closed = true;
           cleanupAbort();
@@ -188,7 +204,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
             safeEnqueue({ type: "text-delta", id: textId, delta });
           },
           onUsage: (usage) => {
-            latestUsage = usage;
+            latestUsage = mergeUsage(latestUsage, usage);
           },
           onToolCall: (call) => {
             if (closed) return;

@@ -107,14 +107,22 @@ export function parseAcpModelCatalog(result: AcpSessionNewResult): AgyModelSpec[
 export class ModelCatalog {
   private models: AgyModelSpec[] = FALLBACK_MODELS;
   private updatedAt = 0;
+  private readonly persist: boolean;
+  private readonly cachePath: string;
+
+  constructor(options?: { persist?: boolean; cacheFilePath?: string }) {
+    this.persist = options?.persist ?? true;
+    this.cachePath = options?.cacheFilePath || getCacheFilePath();
+  }
 
   getModels(): AgyModelSpec[] {
     return this.models;
   }
 
   loadFromDisk(): { stale: boolean } {
+    if (!this.persist) return { stale: true };
     try {
-      const raw = fs.readFileSync(getCacheFilePath(), "utf8");
+      const raw = fs.readFileSync(this.cachePath, "utf8");
       const parsed = JSON.parse(raw) as CachedCatalog;
       if (Array.isArray(parsed.models) && parsed.models.length > 0) {
         this.models = parsed.models;
@@ -132,7 +140,9 @@ export class ModelCatalog {
     const changed = JSON.stringify(next) !== JSON.stringify(this.models);
     this.models = next;
     this.updatedAt = Date.now();
-    this.saveToDisk();
+    if (this.persist) {
+      this.saveToDisk();
+    }
     return changed;
   }
 
@@ -170,7 +180,7 @@ export class ModelCatalog {
 
   private saveToDisk(): void {
     try {
-      const filePath = getCacheFilePath();
+      const filePath = this.cachePath;
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
       const payload: CachedCatalog = {
         updatedAt: this.updatedAt,
