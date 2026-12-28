@@ -28,6 +28,8 @@ import {
   buildSystemPromptAppend,
   convertToolResultOutput,
   preserveMidConversationSystemMessages,
+  sanitizeSystemTextForAgent,
+  syncSystemPartsForAgent,
 } from "../src/prompt-converter.ts";
 import {
   appendTrailingUserMessagesToToolResult,
@@ -424,6 +426,64 @@ describe("mid-turn synthetic / trailing user message continuation", () => {
     assert.match(replayText, /<opencode_active_agent>/);
     assert.match(replayText, /Active OpenCode agent: build \(NOT Plan mode\)/);
     assert.match(buildActiveAgentModeNotice("plan"), /Plan mode/);
+
+    // System prompt reconciliation strips stale turn-0 Plan mode when active agent is `build`
+    const planText =
+      "You are in Plan mode. Discuss the plan with the user directly in the conversation. Do not create or update plan files unless the user explicitly asks you to; when they do, write them only in:\n/Users/me/.opencode/plan\n\nDo not modify any other files or ask a subagent to do so.\n\nYou remain in Plan mode until the user switches agents. If the user asks you to implement changes, do not do so. Tell them they need to switch agents.";
+    const systemParts = [
+      { text: "Core OpenCode system prompt." },
+      {
+        text: `AGENTS.md rules\n\n${planText}`,
+        metadata: {
+          experimental: {
+            instructions: [
+              { key: "core/instructions", text: "AGENTS.md rules" },
+              { key: "core/agent", text: planText },
+            ],
+          },
+        },
+      },
+    ];
+    const buildSystem = syncSystemPartsForAgent(systemParts, rawMessages, "build");
+    const buildJoined = buildSystem.map((p) => p.text).join("\n\n");
+    assert.match(buildJoined, /AGENTS\.md rules/);
+    assert.doesNotMatch(buildJoined, /You are in Plan mode/);
+    assert.doesNotMatch(sanitizeSystemTextForAgent(planText, "build"), /Plan mode/);
+
+    // And when switching from Build -> Plan (where turn-0 had no Plan text), injects Plan instructions into system
+    const planSystem = syncSystemPartsForAgent(
+      [{ text: "Core OpenCode system prompt." }],
+      [
+        {
+          role: "system",
+          content: [{ type: "text", text: planText }],
+          metadata: { instructionSources: ["core/agent"] },
+        },
+      ],
+      "plan",
+    );
+    assert.match(planSystem.map((p) => p.text).join("\n\n"), /\/Users\/me\/\.opencode\/plan/);
+
+    // Stripping stale core/agent system messages keeps AGENTS.md / Code Mode updates intact
+    const mixedMessages = [
+      {
+        role: "system",
+        content: [{ type: "text", text: planText }],
+        metadata: { instructionSources: ["core/agent"] },
+      },
+      {
+        role: "system",
+        content: [{ type: "text", text: "Code Mode catalog updated." }],
+        metadata: { instructionSources: ["core/codemode"] },
+      },
+      { role: "user", content: [{ type: "text", text: "continue" }] },
+    ];
+    const filtered = preserveMidConversationSystemMessages(mixedMessages, {
+      stripAgentModeUpdates: true,
+    });
+    assert.equal(filtered.length, 2);
+    assert.equal(filtered[0]!.role, "user");
+    assert.match((filtered[0]!.content as any)[0].text, /Code Mode catalog updated/);
   });
 
   it("does not match stale tool results behind a newer assistant message", () => {

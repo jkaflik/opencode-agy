@@ -40,7 +40,7 @@ export function extractSystemAndMessages(prompt: LanguageModelV3Prompt): {
 export function buildSystemPromptAppend(
   openCodeSystemText: string,
   tools: readonly LanguageModelV3FunctionTool[],
-  options?: { isAuxiliary?: boolean },
+  options?: { isAuxiliary?: boolean; currentAgent?: string },
 ): string {
   const sections: string[] = [];
 
@@ -54,18 +54,23 @@ export function buildSystemPromptAppend(
     );
   } else if (tools.length > 0) {
     const bareNames = tools.map((t) => `\`${t.name}\``).join(", ");
-    sections.push(
-      [
-        "[OpenCode Tool Bridge]",
-        `All OpenCode tools are exposed via the "opencode" MCP server with a \`${MCP_TOOL_PREFIX}\` prefix (which may include a per-session suffix such as \`${MCP_TOOL_PREFIX}<id>_<tool>\`).`,
-        `Bridged OpenCode tools: ${bareNames}.`,
-        "When instructions below refer to a tool by its bare name, always invoke the exact matching tool name from your declared tool list (do not guess un-suffixed names).",
-      ].join("\n"),
-    );
+    const bridgeLines = [
+      "[OpenCode Tool Bridge]",
+      `All OpenCode tools are exposed via the "opencode" MCP server with a \`${MCP_TOOL_PREFIX}\` prefix (which may include a per-session suffix such as \`${MCP_TOOL_PREFIX}<id>_<tool>\`).`,
+      `Bridged OpenCode tools: ${bareNames}.`,
+      "When instructions below refer to a tool by its bare name, always invoke the exact matching tool name from your declared tool list (do not guess un-suffixed names).",
+    ];
+    if (options?.currentAgent) {
+      bridgeLines.push(`Active OpenCode agent: \`${options.currentAgent}\`.`);
+    }
+    sections.push(bridgeLines.join("\n"));
   }
 
-  if (openCodeSystemText.trim()) {
-    sections.push(openCodeSystemText.trim());
+  const sanitizedSystem = options?.isAuxiliary
+    ? openCodeSystemText.trim()
+    : sanitizeSystemTextForAgent(openCodeSystemText, options?.currentAgent).trim();
+  if (sanitizedSystem) {
+    sections.push(sanitizedSystem);
   }
 
   return sections.join("\n\n");
@@ -277,31 +282,160 @@ export function formatMessageAsTranscript(
 
 export const SYSTEM_UPDATE_PREFIX = "[OpenCode System Instruction Update]";
 
+const PLAN_MODE_BLOCK_RE =
+  /You are in Plan mode\.[\s\S]*?Tell them they need to switch agents\./g;
+const PLAN_EXIT_BLOCK_RE =
+  /You are no longer the Plan agent,[\s\S]*?no longer active\./g;
+
+const DEFAULT_PLAN_MODE_INSTRUCTIONS = [
+  "You are in Plan mode. Discuss the plan with the user directly in the conversation. Do not create or update plan files unless the user explicitly asks you to.",
+  "",
+  "Do not modify any other files or ask a subagent to do so.",
+  "",
+  "You remain in Plan mode until the user switches agents. If the user asks you to implement changes, do not do so. Tell them they need to switch agents.",
+].join("\n");
+
+function extractSystemMessageText(msg: { content?: unknown }): string {
+  if (typeof msg.content === "string") return msg.content;
+  if (Array.isArray(msg.content)) {
+    return msg.content
+      .filter((p: any) => p?.type === "text" && typeof p.text === "string")
+      .map((p: any) => p.text)
+      .join("\n");
+  }
+  return "";
+}
+
+/**
+ * Strips stale turn-0 OpenCode Plan mode restrictions from a system prompt string when
+ * the active OpenCode agent is NOT `plan` (e.g. `build`), and ensures Plan mode
+ * instructions are present when the active agent IS `plan`.
+ */
+export function sanitizeSystemTextForAgent(text: string, currentAgent?: string): string {
+  const agent = currentAgent?.trim().toLowerCase();
+  if (!agent) return text;
+  if (agent === "plan") {
+    return text;
+  }
+  return text
+    .replace(PLAN_MODE_BLOCK_RE, "")
+    .replace(PLAN_EXIT_BLOCK_RE, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/**
+ * Reconciles OpenCode's frozen turn-0 `system` parts with the live `agent` (`plan` vs `build`).
+ *
+ * OpenCode freezes `context.system` at turn 0 for prompt-cache stability and emits subsequent
+ * `Plan <-> Build` switches as mid-conversation `role: "system"` messages. Because Antigravity
+ * (`agy acp`) keeps `systemPromptAppend` at system-level authority across internal compactions,
+ * leaving a turn-0 `"You are in Plan mode..."` block inside `system` after switching to `build`
+ * causes the model to obey the system-level Plan restriction over user-turn overrides.
+ */
+export function syncSystemPartsForAgent<
+  S extends { text: string; metadata?: Record<string, any> },
+  M extends { role?: string; content?: unknown; metadata?: Record<string, any> },
+>(systemParts: readonly S[], messages: readonly M[], currentAgent?: string): S[] {
+  const agent = currentAgent?.trim().toLowerCase();
+  if (!agent) return systemParts as S[];
+
+  if (agent !== "plan") {
+    const cleaned: S[] = [];
+    for (const part of systemParts) {
+      let nextText = part.text;
+      const instructions = part.metadata?.experimental?.instructions;
+      if (Array.isArray(instructions)) {
+        const hadCoreAgent = instructions.some((item: any) => item?.key === "core/agent");
+        if (hadCoreAgent) {
+          for (const item of instructions) {
+            if (item?.key === "core/agent" && typeof item.text === "string" && item.text.trim()) {
+              nextText = nextText.replace(item.text, "");
+            }
+          }
+        }
+      }
+      nextText = sanitizeSystemTextForAgent(nextText, agent);
+      if (nextText) {
+        cleaned.push(nextText === part.text ? part : { ...part, text: nextText });
+      }
+    }
+    return cleaned;
+  }
+
+  // agent === "plan": ensure system parts include Plan mode instructions
+  const alreadyHasPlan = systemParts.some((p) => p.text.includes("You are in Plan mode."));
+  if (alreadyHasPlan) {
+    return systemParts as S[];
+  }
+
+  let planText: string | undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg?.role !== "system") continue;
+    const text = extractSystemMessageText(msg);
+    const match = text.match(PLAN_MODE_BLOCK_RE);
+    if (match && match[0]) {
+      planText = match[0];
+      break;
+    }
+  }
+
+  return [
+    ...systemParts,
+    { text: planText || DEFAULT_PLAN_MODE_INSTRUCTIONS } as S,
+  ];
+}
+
 /**
  * OpenCode v2's AISDK message adapter (`ff`) drops mid-conversation `role: "system"`
  * messages (Plan/Build agent switches, AGENTS.md diffs, Code Mode catalog updates)
  * before `LanguageModelV3.doStream()` receives `options.prompt`.
  *
- * Converting them to `role: "user"` messages inside `ctx.session.hook("context")`
- * preserves them intact for `opencode-agy` without mutating the initial system prompt.
+ * Converting non-`core/agent` system updates to `role: "user"` messages inside
+ * `ctx.session.hook("context")` preserves AGENTS.md diffs and Code Mode catalog updates
+ * intact, while stale `core/agent` Plan/Build notices are dropped once `system` is synced
+ * directly to the live `input.agent`.
  */
-export function preserveMidConversationSystemMessages<T extends { role?: string; content?: unknown }>(
-  messages: readonly T[],
-): T[] {
+export function preserveMidConversationSystemMessages<
+  T extends { role?: string; content?: unknown; metadata?: Record<string, any> },
+>(messages: readonly T[], options?: { stripAgentModeUpdates?: boolean }): T[] {
+  const stripAgent = options?.stripAgentModeUpdates === true;
   let changed = false;
-  const result = messages.map((msg) => {
-    if (msg?.role !== "system") return msg;
-    let text = "";
-    if (typeof msg.content === "string") {
-      text = msg.content;
-    } else if (Array.isArray(msg.content)) {
-      text = msg.content
-        .filter((p: any) => p?.type === "text" && typeof p.text === "string")
-        .map((p: any) => p.text)
-        .join("\n");
+  const result: T[] = [];
+
+  for (const msg of messages) {
+    if (msg?.role !== "system") {
+      result.push(msg);
+      continue;
     }
-    text = text.trim();
-    if (!text) return msg;
+
+    const sources = msg.metadata?.instructionSources;
+    const isOnlyCoreAgent =
+      Array.isArray(sources) && sources.length === 1 && sources[0] === "core/agent";
+    if (stripAgent && isOnlyCoreAgent) {
+      changed = true;
+      continue;
+    }
+
+    let text = extractSystemMessageText(msg).trim();
+    if (stripAgent && text) {
+      text = text
+        .replace(PLAN_MODE_BLOCK_RE, "")
+        .replace(PLAN_EXIT_BLOCK_RE, "")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+      if (!text) {
+        changed = true;
+        continue;
+      }
+    }
+
+    if (!text) {
+      result.push(msg);
+      continue;
+    }
+
     changed = true;
     const base: Record<string, unknown> = {
       role: "user",
@@ -310,8 +444,9 @@ export function preserveMidConversationSystemMessages<T extends { role?: string;
     if ("id" in msg && (msg as any).id !== undefined) {
       base.id = (msg as any).id;
     }
-    return base as unknown as T;
-  });
+    result.push(base as unknown as T);
+  }
+
   return changed ? result : (messages as T[]);
 }
 

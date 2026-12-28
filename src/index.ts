@@ -7,7 +7,10 @@ import {
   NanoBananaGenerator,
 } from "./image-model.ts";
 import { AgyLanguageModel } from "./language-model.ts";
-import { preserveMidConversationSystemMessages } from "./prompt-converter.ts";
+import {
+  preserveMidConversationSystemMessages,
+  syncSystemPartsForAgent,
+} from "./prompt-converter.ts";
 import { SessionManager } from "./session-manager.ts";
 import {
   IMAGE_MODEL_ID,
@@ -260,13 +263,23 @@ export default Plugin.define({
         { providerID: PROVIDER_ID as any },
       );
 
-      // Preserve mid-conversation `role: "system"` instruction updates (Plan/Build switches,
-      // AGENTS.md diffs, Code Mode catalog updates) before OpenCode's AISDK adapter drops them
+      // Reconcile frozen turn-0 Plan/Build instructions in `system` with live `input.agent`
+      // (so `agy acp` internal compaction can never resurrect stale Plan restrictions), and
+      // preserve other mid-conversation `role: "system"` updates (AGENTS.md diffs, Code Mode
+      // catalog updates) before OpenCode's AISDK adapter drops them.
       yield* ctx.session.hook(
         "context",
         (input) =>
           Effect.sync(() => {
-            input.messages = preserveMidConversationSystemMessages(input.messages);
+            const activeAgent = String(input.agent ?? "");
+            input.system = syncSystemPartsForAgent(
+              input.system as any[],
+              input.messages as any[],
+              activeAgent,
+            ) as any;
+            input.messages = preserveMidConversationSystemMessages(input.messages as any[], {
+              stripAgentModeUpdates: Boolean(activeAgent),
+            }) as any;
           }),
         { providerID: PROVIDER_ID as any },
       );

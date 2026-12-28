@@ -397,6 +397,7 @@ export class SessionManager {
     const { systemText, nonSystemMessages } = extractSystemAndMessages(callOptions.prompt);
     const systemPromptAppend = buildSystemPromptAppend(systemText, functionTools, {
       isAuxiliary,
+      currentAgent: isAuxiliary ? undefined : currentAgent || undefined,
     });
     const systemHash = sha256Short(systemPromptAppend);
     const toolsHash = hashTools(functionTools);
