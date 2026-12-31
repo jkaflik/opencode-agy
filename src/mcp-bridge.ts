@@ -47,11 +47,75 @@ interface McpExposedTool {
   };
 }
 
-function sanitizeInputSchema(schema: unknown): Record<string, unknown> {
+function sanitizeSchemaMap(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    out[key] = sanitizeSchemaNode(val);
+  }
+  return out;
+}
+
+function sanitizeSchemaNode(schema: unknown): unknown {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
+    return schema;
+  }
+
+  const copy: Record<string, unknown> = { ...(schema as Record<string, unknown>) };
+  delete copy.$schema;
+
+  // Gemini rejects empty string (and null) elements in `enum`, as well as empty `enum` arrays.
+  if (Array.isArray(copy.enum)) {
+    const hadEmptyString = copy.enum.some((v) => v === "");
+    const filtered = copy.enum.filter((v) => v !== "" && v !== null);
+    if (filtered.length > 0) {
+      copy.enum = filtered;
+    } else {
+      delete copy.enum;
+    }
+    if (hadEmptyString && copy.default === "") {
+      delete copy.default;
+    }
+  }
+
+  if (copy.const === "") {
+    delete copy.const;
+  }
+
+  for (const mapKey of ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"] as const) {
+    if (copy[mapKey] && typeof copy[mapKey] === "object" && !Array.isArray(copy[mapKey])) {
+      copy[mapKey] = sanitizeSchemaMap(copy[mapKey]);
+    }
+  }
+
+  if (Array.isArray(copy.items)) {
+    copy.items = copy.items.map((item) => sanitizeSchemaNode(item));
+  } else if (copy.items && typeof copy.items === "object") {
+    copy.items = sanitizeSchemaNode(copy.items);
+  }
+
+  for (const arrKey of ["prefixItems", "anyOf", "oneOf", "allOf"] as const) {
+    if (Array.isArray(copy[arrKey])) {
+      copy[arrKey] = (copy[arrKey] as unknown[]).map((item) => sanitizeSchemaNode(item));
+    }
+  }
+
+  if (copy.additionalProperties && typeof copy.additionalProperties === "object" && !Array.isArray(copy.additionalProperties)) {
+    copy.additionalProperties = sanitizeSchemaNode(copy.additionalProperties);
+  }
+
+  for (const subKey of ["not", "if", "then", "else"] as const) {
+    if (copy[subKey] && typeof copy[subKey] === "object" && !Array.isArray(copy[subKey])) {
+      copy[subKey] = sanitizeSchemaNode(copy[subKey]);
+    }
+  }
+
+  return copy;
+}
+
+export function sanitizeInputSchema(schema: unknown): Record<string, unknown> {
   if (schema && typeof schema === "object" && !Array.isArray(schema)) {
-    const copy: Record<string, unknown> = { ...(schema as Record<string, unknown>) };
-    // Strip JSON Schema $schema meta key if present; ensure top-level type is object
-    delete copy.$schema;
+    const copy = sanitizeSchemaNode(schema) as Record<string, unknown>;
     if (!copy.type) {
       copy.type = "object";
     }

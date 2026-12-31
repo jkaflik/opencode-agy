@@ -19,7 +19,7 @@ import {
 } from "../src/image-model.ts";
 import { model as createAgyImageProviderModel } from "../src/image-provider.ts";
 import { createAgy } from "../src/index.ts";
-import { McpBridgeServer } from "../src/mcp-bridge.ts";
+import { McpBridgeServer, sanitizeInputSchema } from "../src/mcp-bridge.ts";
 import { ModelCatalog, parseAcpModelCatalog } from "../src/model-catalog.ts";
 import {
   SYSTEM_UPDATE_PREFIX,
@@ -34,6 +34,7 @@ import {
 import {
   appendTrailingUserMessagesToToolResult,
   computeStepUsageDelta,
+  detectAgyInlineError,
   extractMidTurnToolContinuation,
 } from "../src/session-manager.ts";
 
@@ -334,6 +335,86 @@ describe("mcp-bridge", () => {
     } finally {
       await bridge.dispose();
     }
+  });
+
+  it("recursively strips empty-string and null enum entries so Gemini accepts MCP tool schemas", () => {
+    const raw = {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      properties: {
+        on_expire: {
+          type: "string",
+          enum: ["", "tombstone", "demote", "anonymize"],
+          default: "",
+        },
+        sensitivity: {
+          type: "string",
+          enum: ["", "low", "medium", "high"],
+        },
+        onlyEmpty: {
+          type: "string",
+          enum: ["", null],
+        },
+        nested: {
+          type: "object",
+          properties: {
+            recipe: {
+              type: "string",
+              enum: ["", "fast", "balanced"],
+            },
+          },
+          additionalProperties: {
+            type: "string",
+            enum: ["", "a"],
+          },
+        },
+        list: {
+          type: "array",
+          items: {
+            anyOf: [
+              { type: "string", enum: ["", "x", "y"] },
+              { type: "string", const: "" },
+            ],
+          },
+        },
+      },
+    };
+
+    const sanitized = sanitizeInputSchema(raw) as any;
+    assert.equal(sanitized.$schema, undefined);
+    assert.deepEqual(sanitized.properties.on_expire.enum, ["tombstone", "demote", "anonymize"]);
+    assert.equal(sanitized.properties.on_expire.default, undefined);
+    assert.deepEqual(sanitized.properties.sensitivity.enum, ["low", "medium", "high"]);
+    assert.equal(sanitized.properties.onlyEmpty.enum, undefined);
+    assert.deepEqual(sanitized.properties.nested.properties.recipe.enum, ["fast", "balanced"]);
+    assert.deepEqual(sanitized.properties.nested.additionalProperties.enum, ["a"]);
+    assert.deepEqual(sanitized.properties.list.items.anyOf[0].enum, ["x", "y"]);
+    assert.equal(sanitized.properties.list.items.anyOf[1].const, undefined);
+    // Original schema must not be mutated
+    assert.deepEqual(raw.properties.on_expire.enum, ["", "tombstone", "demote", "anonymize"]);
+  });
+
+  it("detects inline ACP warning errors without flagging normal assistant replies", () => {
+    const invalidArg = detectAgyInlineError(
+      "\n⚠ INVALID_ARGUMENT (code 400): * GenerateContentRequest.tools[0].function_declarations[10].parameters.properties[on_expire].enum[0]: cannot be empty",
+    );
+    assert.ok(invalidArg);
+    assert.match(invalidArg, /^INVALID_ARGUMENT \(code 400\)/);
+
+    const quota = detectAgyInlineError(
+      "\n⚠ RESOURCE_EXHAUSTED (code 429): Quota exceeded",
+    );
+    assert.ok(quota);
+    assert.match(quota, /^RESOURCE_EXHAUSTED \(code 429\)/);
+
+    assert.equal(
+      detectAgyInlineError("Tak, jak najbardziej. ⚠ Uwaga na ciśnienie wody."),
+      null,
+    );
+    assert.equal(
+      detectAgyInlineError("⚠ Uwaga: pamiętaj o wyłączeniu zasilania."),
+      null,
+    );
   });
 });
 

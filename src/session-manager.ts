@@ -228,6 +228,20 @@ export function appendTrailingUserMessagesToToolResult(
   };
 }
 
+/**
+ * Antigravity CLI sometimes surfaces upstream Gemini/Claude transport errors as a plain
+ * `agent_message_chunk` starting with `⚠ <STATUS> (code <HTTP>): ...` and then resolves
+ * `session/prompt` with `end_turn` and zero token usage. Recognize those before treating
+ * them as normal assistant text so callers receive a real error (and gateway can fall back).
+ */
+const INLINE_ACP_ERROR_RE =
+  /^\s*⚠\s+(?:[A-Z][A-Z0-9_]*\s*\(code\s+\d{3}\)|(?:INVALID_ARGUMENT|RESOURCE_EXHAUSTED|UNAUTHENTICATED|PERMISSION_DENIED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|FAILED_PRECONDITION|ABORTED|OUT_OF_RANGE|UNKNOWN)\s*:)/;
+
+export function detectAgyInlineError(text: string): string | null {
+  if (!INLINE_ACP_ERROR_RE.test(text)) return null;
+  return text.trim().replace(/^⚠\s*/, "");
+}
+
 interface BridgedSession {
   openCodeSessionId: string;
   ephemeral: boolean;
@@ -251,6 +265,10 @@ interface BridgedSession {
 
   /** High-water mark of cumulative `turnUsage` already emitted within the active ACP prompt. */
   reportedTurnUsage: CumulativeUsageSnapshot;
+  /** Whether the active ACP prompt has emitted any real assistant thought, text, or tool call. */
+  promptHasContent: boolean;
+  /** Non-null when `agy acp` emitted an inline `⚠ ...` backend error instead of assistant output. */
+  promptInlineError: Error | null;
 
   /** Currently running ACP session/prompt promise (spans across suspended MCP tool turns!). */
   activePrompt: Promise<void> | null;
@@ -576,6 +594,7 @@ export class SessionManager {
       params.functionTools,
       (call) => {
         if (!sessionRef) return;
+        sessionRef.promptHasContent = true;
         this.emitToSession(sessionRef, { kind: "tool_call", call });
       },
     );
@@ -631,6 +650,8 @@ export class SessionManager {
       lastSyncedUserIndex: -1,
       lastSyncedUserDigest: "",
       reportedTurnUsage: emptyUsageSnapshot(),
+      promptHasContent: false,
+      promptInlineError: null,
       activePrompt: null,
       activeTurn: null,
       bufferedEvents: [],
@@ -653,6 +674,23 @@ export class SessionManager {
     if (update.sessionUpdate === "agent_message_chunk") {
       const content = update.content as { type?: string; text?: string } | undefined;
       if (content?.type === "text" && typeof content.text === "string" && content.text.length > 0) {
+        if (session.promptInlineError) {
+          return;
+        }
+        if (
+          !session.promptHasContent &&
+          session.reportedTurnUsage.inputTokens === 0 &&
+          session.reportedTurnUsage.outputTokens === 0
+        ) {
+          const inlineError = detectAgyInlineError(content.text);
+          if (inlineError) {
+            const err = new Error(inlineError);
+            session.promptInlineError = err;
+            this.emitToSession(session, { kind: "error", err });
+            return;
+          }
+        }
+        session.promptHasContent = true;
         this.emitToSession(session, { kind: "text", delta: content.text });
       }
       return;
@@ -661,6 +699,10 @@ export class SessionManager {
     if (update.sessionUpdate === "agent_thought_chunk") {
       const content = update.content as { type?: string; text?: string } | undefined;
       if (content?.type === "text" && typeof content.text === "string" && content.text.length > 0) {
+        if (session.promptInlineError) {
+          return;
+        }
+        session.promptHasContent = true;
         this.emitToSession(session, { kind: "thought", delta: content.text });
       }
       return;
@@ -733,12 +775,19 @@ export class SessionManager {
     session.pendingLastUserIndex = lastUserIndex;
     session.pendingLastUserDigest = lastUserDigest;
     session.reportedTurnUsage = emptyUsageSnapshot();
+    session.promptHasContent = false;
+    session.promptInlineError = null;
     const promptPromise = this.acpClient
       .prompt(session.acpSessionId, blocks)
       .then((res: AcpPromptResult) => {
         session.activePrompt = null;
         session.lastActivityAt = Date.now();
         this.lastProcessActivityAt = Date.now();
+        if (session.promptInlineError) {
+          session.promptInlineError = null;
+          void this.closeBridgedSession(session.openCodeSessionId);
+          return;
+        }
         // Account for the assistant message OpenCode will append after finish
         session.lastSyncedNonSystemLen = session.pendingNonSystemLen + 1;
         session.lastSyncedUserIndex = session.pendingLastUserIndex;
@@ -760,7 +809,10 @@ export class SessionManager {
         session.activePrompt = null;
         const error = err instanceof Error ? err : new Error(String(err));
         this.mcpBridge.rejectAllPending(session.routeKey, error);
-        this.emitToSession(session, { kind: "error", err: error });
+        if (!session.promptInlineError) {
+          this.emitToSession(session, { kind: "error", err: error });
+        }
+        session.promptInlineError = null;
         if (session.ephemeral) {
           void this.closeBridgedSession(session.openCodeSessionId);
         }
