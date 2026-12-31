@@ -454,6 +454,15 @@ export function classifyAgyError(err: unknown): {
     };
   }
 
+  if (/\b400\b|invalid_argument/i.test(raw)) {
+    return {
+      status: 400,
+      type: "invalid_request_error",
+      code: "invalid_request",
+      message: "Antigravity rejected the request",
+    };
+  }
+
   if (/\b503\b|no capacity|overloaded|unavailable|ENOENT|exited unexpectedly/i.test(raw)) {
     return {
       status: 503,
